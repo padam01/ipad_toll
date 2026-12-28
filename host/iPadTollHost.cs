@@ -635,6 +635,12 @@ namespace iPadTollHost
         {
             string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
             if (File.Exists(local)) return local;
+
+            string wingetLink = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft\\WinGet\\Links\\ffmpeg.exe");
+            if (File.Exists(wingetLink)) return wingetLink;
+
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string dir in pathEnv.Split(';'))
             {
@@ -727,6 +733,9 @@ namespace iPadTollHost
             catch { }
         }
 
+        private static int _nvencFrameCount = 0;
+        private static Stopwatch _nvencFpsTimer = Stopwatch.StartNew();
+
         private static void EmitCompleteNals(List<byte> acc)
         {
             int firstStart = FindStartCode(acc, 0);
@@ -747,6 +756,17 @@ namespace iPadTollHost
                     int nalType = nal[0] & 0x1F;
                     if (nalType == 7) _lastSps = nal;
                     else if (nalType == 8) _lastPps = nal;
+                    else if (nalType == 1 || nalType == 5)
+                    {
+                        _lastEncodeMs = 2; // NVENC hardware zero-latency ~2ms
+                        _nvencFrameCount++;
+                        if (_nvencFpsTimer.ElapsedMilliseconds >= 1000)
+                        {
+                            _currentFps = (int)Math.Round(_nvencFrameCount * 1000.0 / _nvencFpsTimer.ElapsedMilliseconds);
+                            _nvencFrameCount = 0;
+                            _nvencFpsTimer.Restart();
+                        }
+                    }
 
                     foreach (var c in _clients.Keys)
                     {
