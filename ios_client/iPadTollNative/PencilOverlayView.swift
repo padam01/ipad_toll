@@ -81,6 +81,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private var urlSession: URLSession?
     private var isConnected = false
     private var isContact = false
+    private var isModalAdjust = false
 
     private let hoverRing: UIView = {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
@@ -162,6 +163,13 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         return true
     }
 
+    func beginModalAdjust(vks: [Int]) {
+        isModalAdjust = true
+        sendKeyCombo(vks)
+        updateCursorStyle()
+        onStatusChange?("Húzd a tollat a méret/erő állításához, majd emeld fel!")
+    }
+
     func resetZoom() {
         zoomScale = 1.0
         panOffset = .zero
@@ -196,6 +204,23 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handleOneFingerOrbit(_ recognizer: UIPanGestureRecognizer) {
+        if isModalAdjust {
+            let loc = recognizer.location(in: self)
+            switch recognizer.state {
+            case .began, .changed:
+                updateCursor(at: loc, contact: true, visible: true, scale: 1.1)
+                sendMouse(action: "move", button: "", point: loc)
+            case .ended, .cancelled:
+                sendMouse(action: "down", button: "left", point: loc)
+                sendMouse(action: "up", button: "left", point: loc)
+                isModalAdjust = false
+                updateCursorStyle()
+                onStatusChange?("Wacom Mód Aktív")
+            default:
+                break
+            }
+            return
+        }
         guard fingerGestureMode == .blenderViewport else { return }
         let loc = recognizer.location(in: self)
         switch recognizer.state {
@@ -361,6 +386,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         let loc = touch.preciseLocation(in: self)
         updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
 
+        if isModalAdjust {
+            sendMouse(action: "move", button: "", point: loc)
+            return
+        }
+
         if toolMode == .middleMouse {
             sendMouse(action: "down", button: "middle", point: loc)
             return
@@ -377,7 +407,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
-        if toolMode == .middleMouse || toolMode == .rightMouse {
+        if isModalAdjust || toolMode == .middleMouse || toolMode == .rightMouse {
             let loc = touch.preciseLocation(in: self)
             updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
             sendMouse(action: "move", button: "", point: loc)
@@ -399,6 +429,15 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         isContact = false
         let loc = touch.preciseLocation(in: self)
         updateCursor(at: loc, contact: false, visible: true, scale: 1.0)
+
+        if isModalAdjust {
+            sendMouse(action: "down", button: "left", point: loc)
+            sendMouse(action: "up", button: "left", point: loc)
+            isModalAdjust = false
+            updateCursorStyle()
+            onStatusChange?("Wacom Mód Aktív")
+            return
+        }
 
         if toolMode == .middleMouse {
             sendMouse(action: "up", button: "middle", point: loc)

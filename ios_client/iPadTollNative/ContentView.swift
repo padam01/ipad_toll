@@ -143,9 +143,9 @@ struct ContentView: View {
                         case .undo:
                             overlayRef?.sendKeyCombo([0x11, 0x5A])
                         case .brushSize:
-                            overlayRef?.sendKeyCombo([0x46])
+                            overlayRef?.beginModalAdjust(vks: [0x46])
                         case .brushStrength:
-                            overlayRef?.sendKeyCombo([0x10, 0x46])
+                            overlayRef?.beginModalAdjust(vks: [0x10, 0x46])
                         case .toggleOrbit:
                             toolMode = (toolMode == .middleMouse) ? .pen : .middleMouse
                         case .rightClick:
@@ -159,9 +159,9 @@ struct ContentView: View {
                         case .toggleOrbit:
                             toolMode = (toolMode == .middleMouse) ? .pen : .middleMouse
                         case .brushSize:
-                            overlayRef?.sendKeyCombo([0x46])
+                            overlayRef?.beginModalAdjust(vks: [0x46])
                         case .brushStrength:
-                            overlayRef?.sendKeyCombo([0x10, 0x46])
+                            overlayRef?.beginModalAdjust(vks: [0x10, 0x46])
                         case .undo:
                             overlayRef?.sendKeyCombo([0x11, 0x5A])
                         case .toggleEraser:
@@ -244,6 +244,7 @@ struct ContentView: View {
                         onKeyDown: { overlayRef?.sendKeyDown($0) },
                         onKeyUp: { overlayRef?.sendKeyUp($0) },
                         onKeyCombo: { overlayRef?.sendKeyCombo($0) },
+                        onModalAdjust: { overlayRef?.beginModalAdjust(vks: $0) },
                         onWheel: { overlayRef?.sendWheel($0) }
                     )
 
@@ -381,6 +382,7 @@ struct ExpressKeysBar: View {
     let onKeyDown: (Int) -> Void
     let onKeyUp: (Int) -> Void
     let onKeyCombo: ([Int]) -> Void
+    let onModalAdjust: ([Int]) -> Void
     let onWheel: (Int) -> Void
 
     @State private var lastTriggeredId: String? = nil
@@ -527,7 +529,13 @@ struct ExpressKeysBar: View {
 
         // Dynamic Blender Mode Keys
         ForEach(modeKeys) { item in
-            tapButton(item.label, id: "m_\(item.label)") { onKeyCombo(item.vks) }
+            tapButton(item.label, id: "m_\(item.label)") {
+                if item.vks == [0x46] || item.vks == [0x10, 0x46] {
+                    onModalAdjust(item.vks)
+                } else {
+                    onKeyCombo(item.vks)
+                }
+            }
         }
 
         barDivider
