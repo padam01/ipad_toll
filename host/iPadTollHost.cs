@@ -1575,7 +1575,7 @@ namespace iPadTollHost
                 _ffmpegWanted = true;
 
                 string ffmpeg = FindFfmpeg();
-                if (ffmpeg == null || tier > 4)
+                if (ffmpeg == null || tier > 5)
                 {
                     Console.WriteLine("[PortableVideo] Optimalizalt BitBlt+JPEG stream indul (fallback).");
                     StartJpegStream(monitorIndex, Math.Min(fps, 60), 65, cursor);
@@ -1585,56 +1585,63 @@ namespace iPadTollHost
                 string tierName;
                 string args;
                 int maxrate = Math.Min(120, bitrateMbps + 5);
+                int bufsize = Math.Max(10, bitrateMbps);
 
                 if (tier == 0)
                 {
                     tierName = "h264_nvenc";
                     args = string.Format(_inv,
-                        "-hide_banner -loglevel error -fflags nobuffer -flags low_delay " +
-                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4}:output_fmt=bgra " +
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4} " +
                         "-c:v h264_nvenc -preset p1 -tune ull -zerolatency 1 -rc cbr -profile:v high " +
-                        "-b:v {2}M -maxrate {3}M -bufsize 10M -g {1} -bf 0 -flags low_delay -flush_packets 1 -f h264 -",
-                        monitorIndex, fps, bitrateMbps, maxrate, cursor);
+                        "-b:v {2}M -maxrate {3}M -bufsize {5}M -g {1} -bf 0 -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
                 }
                 else if (tier == 1)
                 {
-                    tierName = "h264_amf";
+                    tierName = "h264_nvenc-cpu";
                     args = string.Format(_inv,
-                        "-hide_banner -loglevel error -fflags nobuffer -flags low_delay " +
-                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4}:output_fmt=bgra,hwdownload,format=bgra,format=nv12 " +
-                        "-c:v h264_amf -usage ultralowlatency -rc cbr " +
-                        "-b:v {2}M -maxrate {3}M -g {1} -bf 0 -flags low_delay -flush_packets 1 -f h264 -",
-                        monitorIndex, fps, bitrateMbps, maxrate, cursor);
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4},hwdownload,format=bgra,format=nv12 " +
+                        "-c:v h264_nvenc -preset p1 -tune ull -zerolatency 1 -rc cbr -profile:v high " +
+                        "-b:v {2}M -maxrate {3}M -bufsize {5}M -g {1} -bf 0 -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
                 }
                 else if (tier == 2)
                 {
-                    tierName = "h264_qsv";
+                    tierName = "h264_mf";
                     args = string.Format(_inv,
-                        "-hide_banner -loglevel error -fflags nobuffer -flags low_delay " +
-                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4}:output_fmt=bgra,hwdownload,format=bgra,format=nv12 " +
-                        "-c:v h264_qsv -preset veryfast -low_power 1 " +
-                        "-b:v {2}M -maxrate {3}M -g {1} -bf 0 -flags low_delay -flush_packets 1 -f h264 -",
-                        monitorIndex, fps, bitrateMbps, maxrate, cursor);
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4},hwdownload,format=bgra,format=nv12 " +
+                        "-c:v h264_mf -rate_control cbr -b:v {2}M -g {1} -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
                 }
                 else if (tier == 3)
                 {
-                    tierName = "h264_mf";
+                    tierName = "h264_qsv";
                     args = string.Format(_inv,
-                        "-hide_banner -loglevel error -fflags nobuffer -flags low_delay " +
-                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4}:output_fmt=bgra,hwdownload,format=bgra,format=nv12 " +
-                        "-c:v h264_mf -hw_encoding 1 -rate_control cbr " +
-                        "-b:v {2}M -g {1} -flags low_delay -flush_packets 1 -f h264 -",
-                        monitorIndex, fps, bitrateMbps, maxrate, cursor);
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4},hwdownload,format=bgra,format=nv12 " +
+                        "-c:v h264_qsv -preset veryfast -b:v {2}M -maxrate {3}M -g {1} -bf 0 -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
+                }
+                else if (tier == 4)
+                {
+                    tierName = "h264_amf";
+                    args = string.Format(_inv,
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4},hwdownload,format=bgra,format=nv12 " +
+                        "-c:v h264_amf -usage ultralowlatency -rc cbr -b:v {2}M -maxrate {3}M -g {1} -bf 0 -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
                 }
                 else
                 {
                     tierName = "libx264";
                     args = string.Format(_inv,
-                        "-hide_banner -loglevel error -fflags nobuffer -flags low_delay " +
-                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4}:output_fmt=bgra,hwdownload,format=bgra,format=yuv420p " +
-                        "-c:v libx264 -preset ultrafast -tune zerolatency -profile:v high " +
-                        "-b:v {2}M -maxrate {3}M -bufsize 8M -g {1} -bf 0 -flags low_delay -flush_packets 1 -f h264 -",
-                        monitorIndex, fps, bitrateMbps, maxrate, cursor);
+                        "-hide_banner -loglevel error -fflags nobuffer " +
+                        "-f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse={4},hwdownload,format=bgra,format=yuv420p " +
+                        "-c:v libx264 -preset ultrafast -tune zerolatency -b:v {2}M -maxrate {3}M -bufsize {5}M -g {1} -bf 0 -flush_packets 1 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, maxrate, cursor, bufsize);
                 }
 
                 var psi = new ProcessStartInfo(ffmpeg, args)
