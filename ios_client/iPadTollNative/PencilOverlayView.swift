@@ -77,6 +77,12 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private var startPan: CGSize = .zero
     private var lastPinchScale: CGFloat = 1.0
     private var isBlenderPanShiftHeld = false
+    private var isOneFingerOrbitActive = false
+    private var lastMultiTouchTime: CFTimeInterval = 0
+
+    private weak var oneFingerPanRef: UIPanGestureRecognizer?
+    private weak var pinchRef: UIPinchGestureRecognizer?
+    private weak var threeFingerPanRef: UIPanGestureRecognizer?
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -125,6 +131,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         pinch.delegate = self
         addGestureRecognizer(pinch)
+        pinchRef = pinch
 
         // 3. 1-Finger Pan = Blender Orbit (MMB)
         let oneFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleOneFingerOrbit(_:)))
@@ -133,6 +140,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         oneFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         oneFingerPan.delegate = self
         addGestureRecognizer(oneFingerPan)
+        oneFingerPanRef = oneFingerPan
 
         // 4. 3-Finger Pan = Blender Pan (Shift+MMB) or local pan
         let threeFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleThreeFingerPan(_:)))
@@ -141,6 +149,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         threeFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         threeFingerPan.delegate = self
         addGestureRecognizer(threeFingerPan)
+        threeFingerPanRef = threeFingerPan
 
         // 4. 2-Finger Tap = Undo (Ctrl+Z)
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
@@ -161,6 +170,9 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === oneFingerPanRef || otherGestureRecognizer === oneFingerPanRef {
+            return false
+        }
         return true
     }
 
@@ -178,6 +190,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        lastMultiTouchTime = CACurrentMediaTime()
+        if isOneFingerOrbitActive {
+            sendMouse(action: "up", button: "middle", point: recognizer.location(in: self))
+            isOneFingerOrbitActive = false
+        }
         if fingerGestureMode == .blenderViewport {
             if recognizer.state == .began {
                 lastPinchScale = 1.0
@@ -223,20 +240,41 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return
         }
         guard !allowFingerDraw, fingerGestureMode == .blenderViewport else { return }
+        if (pinchRef?.state == .began || pinchRef?.state == .changed) ||
+           (threeFingerPanRef?.state == .began || threeFingerPanRef?.state == .changed) ||
+           (CACurrentMediaTime() - lastMultiTouchTime < 0.22) {
+            if isOneFingerOrbitActive {
+                sendMouse(action: "up", button: "middle", point: recognizer.location(in: self))
+                isOneFingerOrbitActive = false
+            }
+            return
+        }
+
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
+            isOneFingerOrbitActive = true
             sendMouse(action: "down", button: "middle", point: loc)
         case .changed:
-            sendMouse(action: "move", button: "", point: loc)
+            if isOneFingerOrbitActive {
+                sendMouse(action: "move", button: "", point: loc)
+            }
         case .ended, .cancelled:
-            sendMouse(action: "up", button: "middle", point: loc)
+            if isOneFingerOrbitActive {
+                sendMouse(action: "up", button: "middle", point: loc)
+                isOneFingerOrbitActive = false
+            }
         default:
             break
         }
     }
 
     @objc private func handleThreeFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        lastMultiTouchTime = CACurrentMediaTime()
+        if isOneFingerOrbitActive {
+            sendMouse(action: "up", button: "middle", point: recognizer.location(in: self))
+            isOneFingerOrbitActive = false
+        }
         if fingerGestureMode == .blenderViewport {
             let loc = recognizer.location(in: self)
             switch recognizer.state {
