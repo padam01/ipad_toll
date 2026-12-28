@@ -1,0 +1,7 @@
+certs/
+node_modules/
+ios_client/build/
+ios_client/Payload/
+ios_client/*.xcodeproj/
+ios_client/*.ipa
+.DS_Store

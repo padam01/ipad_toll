@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>iPad Toll — PC Képernyő Küldő</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, sans-serif;
+      background: #0b0d10; color: #e6edf3; padding: 24px;
+      display: flex; justify-content: center;
+    }
+    .card {
+      width: 100%; max-width: 760px; background: #141920;
+      border: 1px solid #26303d; border-radius: 12px; padding: 24px;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 18px; color: #9aa6b2; font-size: 14px; line-height: 1.5; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+    label { font-size: 13px; color: #9aa6b2; display: flex; flex-direction: column; gap: 6px; }
+    select, input, button {
+      background: #0f141a; color: #e6edf3; border: 1px solid #2f3b4a;
+      border-radius: 8px; padding: 9px 12px; font-size: 14px;
+    }
+    button.primary {
+      background: #2563eb; border-color: #3b82f6; font-weight: 600; cursor: pointer;
+    }
+    button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.danger { background: #991b1b; border-color: #dc2626; cursor: pointer; }
+    .status {
+      font-family: ui-monospace, monospace; font-size: 12px;
+      background: #0b0e13; border: 1px solid #222b36; border-radius: 8px;
+      padding: 12px; white-space: pre-wrap; color: #9cdcfe;
+    }
+    video {
+      width: 100%; max-height: 320px; background: #000;
+      border-radius: 8px; border: 1px solid #222b36; margin-top: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>iPad Toll — Windows Képernyő Küldő (WebRTC)</h1>
+    <p>
+      Válaszd ki a megosztandó kijelzőt (pl. kiterjesztett virtuális kijelzőt vagy a főmonitort).
+      A Chrome/Edge hardveres NVENC kódolással küldi a képet az iPadre.
+    </p>
+
+    <div class="row">
+      <label>
+        Cél FPS
+        <select id="fpsSelect">
+          <option value="60" selected>60 FPS (ajánlott Wi-Fi-n)</option>
+          <option value="90">90 FPS</option>
+          <option value="120">120 FPS</option>
+        </select>
+      </label>
+
+      <label>
+        Max bitráta (Mbps)
+        <input id="bitrateInput" type="number" min="3" max="80" value="15" style="width: 90px;" />
+      </label>
+
+      <label>
+        Felbontás skála
+        <select id="scaleSelect">
+          <option value="1" selected>1x (natív)</option>
+          <option value="1.5">1.5x kisebb (gyorsabb Wi-Fi)</option>
+          <option value="2">2x kisebb (legkisebb lag)</option>
+        </select>
+      </label>
+
+      <label>
+        Kép prioritás
+        <select id="hintSelect">
+          <option value="motion" selected>Alacsony késleltetés (motion)</option>
+          <option value="detail">Éles UI szöveg (detail)</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row">
+      <button id="startBtn" class="primary">Képernyő megosztása</button>
+      <button id="stopBtn" class="danger" disabled>Leállítás</button>
+    </div>
+
+    <div id="status" class="status">Csatlakozás a szerverhez...</div>
+    <video id="preview" autoplay playsinline muted></video>
+  </div>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const preview = document.getElementById('preview');
+
+    let ws = null;
+    let pc = null;
+    let localStream = null;
+    let ipadReady = false;
+
+    function log(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}`);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'register', role: 'sender' }));
+        log('WebSocket csatlakozva. Kattints a "Képernyő megosztása" gombra, majd nyisd meg az iPaden az URL-t.');
+      };
+      ws.onmessage = async (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'peer-ready' && msg.role === 'ipad') {
+          ipadReady = true;
+          if (localStream) await startWebRtc();
+        } else if (msg.type === 'answer' && pc) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          log('WebRTC kapcsolat aktív az iPaddel.');
+        } else if (msg.type === 'ice' && pc && msg.candidate) {
+          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        }
+      };
+      ws.onclose = () => {
+        log('WebSocket bontva, újracsatlakozás 2 mp múlva...');
+        setTimeout(connectWs, 2000);
+      };
+    }
+
+    async function startWebRtc() {
+      if (!localStream) return;
+      if (pc) pc.close();
+
+      pc = new RTCPeerConnection({ iceServers: [] });
+      const maxBitrate = Number(document.getElementById('bitrateInput').value || 15) * 1000000;
+      const scaleDown = Number(document.getElementById('scaleSelect').value || 1);
+
+      for (const track of localStream.getTracks()) {
+        track.contentHint = document.getElementById('hintSelect').value;
+        const sender = pc.addTrack(track, localStream);
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+        params.encodings[0].maxBitrate = maxBitrate;
+        params.encodings[0].scaleResolutionDownBy = scaleDown;
+        params.degradationPreference = 'maintain-framerate';
+        await sender.setParameters(params).catch(() => {});
+      }
+
+      // Prefer hardware H.264 (NVENC on PC -> VideoToolbox on iPad)
+      if (RTCRtpSender.getCapabilities) {
+        const caps = RTCRtpSender.getCapabilities('video');
+        if (caps && caps.codecs) {
+          const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+          const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
+          for (const t of pc.getTransceivers()) {
+            if (t.setCodecPreferences && h264.length) {
+              t.setCodecPreferences([...h264, ...rest]);
+            }
+          }
+        }
+      }
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate && ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'ice', candidate: e.candidate }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        log(`WebRTC állapot: ${pc.connectionState}`);
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription }));
+      log('WebRTC offer elküldve az iPadnek...');
+    }
+
+    startBtn.onclick = async () => {
+      try {
+        const fps = Number(document.getElementById('fpsSelect').value);
+        localStream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            frameRate: { ideal: fps, max: fps },
+            cursor: 'never'
+          },
+          audio: false
+        });
+        preview.srcObject = localStream;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+
+        localStream.getVideoTracks()[0].onended = () => stopShare();
+        await startWebRtc();
+      } catch (err) {
+        log('Hiba a képernyőmegosztás indításakor: ' + err.message);
+      }
+    };
+
+    function stopShare() {
+      if (localStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+        localStream = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      preview.srcObject = null;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      log('Megosztás leállítva.');
+    }
+
+    stopBtn.onclick = stopShare;
+    connectWs();
+  </script>
+</body>
+</html>

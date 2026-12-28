@@ -1,0 +1,10 @@
+{
+  "name": "ipad-toll-bridge",
+  "version": "1.0.0",
+  "description": "Low-latency wireless iPad + Apple Pencil (Hover, Pressure, Tilt) to Windows Ink / Blender WebRTC bridge",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT"
+}
