@@ -257,14 +257,16 @@ createWsServer(server, (client) => {
   clients.add(client);
 
   client.onmessage = (raw) => {
-    // Fast-path: compact CSV pen packet "p,state,nx,ny,pressure,tiltX,tiltY,twist,barrel,monIdx"
-    if (raw.startsWith('p,')) {
-      penPacketCount++;
-      if (penPacketCount === 1 || penPacketCount % 200 === 0) {
-        console.log(`[Pen] #${penPacketCount} -> ${raw.slice(2)}`);
+    // Fast-path: compact CSV pen ("p,..."), keyboard ("k,..."), or mouse ("m,...") packet
+    if (raw.startsWith('p,') || raw.startsWith('k,') || raw.startsWith('m,')) {
+      if (raw.startsWith('p,')) {
+        penPacketCount++;
+        if (penPacketCount === 1 || penPacketCount % 200 === 0) {
+          console.log(`[Pen] #${penPacketCount} -> ${raw.slice(2)}`);
+        }
       }
       if (penProc && penProc.stdin.writable) {
-        penProc.stdin.write(raw.slice(2) + '\n');
+        penProc.stdin.write(raw + '\n');
       }
       return;
     }

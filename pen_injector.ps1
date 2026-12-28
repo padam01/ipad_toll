@@ -1,7 +1,15 @@
-# Reads normalized pen events from stdin and injects them as native Windows Ink (PT_PEN)
-# events via CreateSyntheticPointerDevice / InjectSyntheticPointerInput.
-# Line format: state,nx,ny,pressure,tiltX,tiltY,twist,barrel,monitorIndex
-#   state: hover | down | move | up | leave
+# Reads pen, keyboard, and mouse events from stdin and injects them as native Windows Ink (PT_PEN)
+# and Win32 SendInput (keyboard shortcuts + mouse orbit/pan/scroll) events.
+#
+# Line formats:
+#   p,state,nx,ny,pressure,tiltX,tiltY,twist,barrel,monitorIndex
+#   k,down,<vkCode>
+#   k,up,<vkCode>
+#   k,tap,<vk1>+<vk2>+...
+#   m,down,<left|right|middle>,nx,ny,monitorIndex
+#   m,move,nx,ny,monitorIndex
+#   m,up,<left|right|middle>,nx,ny,monitorIndex
+#   m,wheel,<delta>
 
 $ErrorActionPreference = "Stop"
 
@@ -26,29 +34,43 @@ public static class PenInjector
     private const uint POINTER_FLAG_UPDATE       = 0x00020000;
     private const uint POINTER_FLAG_UP           = 0x00040000;
 
-    private const uint PEN_FLAG_NONE   = 0x00000000;
-    private const uint PEN_FLAG_BARREL = 0x00000001;
+    private const uint PEN_FLAG_NONE     = 0x00000000;
+    private const uint PEN_FLAG_BARREL   = 0x00000001;
+    private const uint PEN_FLAG_INVERTED = 0x00000002;
+    private const uint PEN_FLAG_ERASER   = 0x00000004;
 
     private const uint PEN_MASK_PRESSURE = 0x00000001;
     private const uint PEN_MASK_ROTATION = 0x00000002;
     private const uint PEN_MASK_TILT_X   = 0x00000004;
     private const uint PEN_MASK_TILT_Y   = 0x00000008;
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT
-    {
-        public int X;
-        public int Y;
-    }
+    private const uint INPUT_MOUSE    = 0;
+    private const uint INPUT_KEYBOARD = 1;
+
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP       = 0x0002;
+
+    private const uint MOUSEEVENTF_MOVE        = 0x0001;
+    private const uint MOUSEEVENTF_LEFTDOWN    = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP      = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN   = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP     = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN  = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP    = 0x0040;
+    private const uint MOUSEEVENTF_WHEEL       = 0x0800;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+    private const uint MOUSEEVENTF_ABSOLUTE    = 0x8000;
+
+    private const int SM_XVIRTUALSCREEN  = 76;
+    private const int SM_YVIRTUALSCREEN  = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RECT
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
+    public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINTER_INFO
@@ -95,16 +117,50 @@ public static class PenInjector
         public uint pressure;
     }
 
-    // Union size on x64: 8-byte aligned header + largest union member (POINTER_TOUCH_INFO = 144 bytes) = 152 bytes
     [StructLayout(LayoutKind.Explicit)]
     public struct POINTER_TYPE_INFO
     {
-        [FieldOffset(0)]
-        public uint type;
-        [FieldOffset(8)]
-        public POINTER_TOUCH_INFO touchInfo;
-        [FieldOffset(8)]
-        public POINTER_PEN_INFO penInfo;
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public POINTER_TOUCH_INFO touchInfo;
+        [FieldOffset(8)] public POINTER_PEN_INFO penInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HARDWAREINPUT
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct INPUT
+    {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public MOUSEINPUT mi;
+        [FieldOffset(8)] public KEYBDINPUT ki;
+        [FieldOffset(8)] public HARDWAREINPUT hi;
     }
 
     private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
@@ -115,11 +171,17 @@ public static class PenInjector
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool InjectSyntheticPointerInput(IntPtr device, [In] POINTER_TYPE_INFO[] pointerInfo, uint count);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
+
     [DllImport("user32.dll")]
     private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     private static IntPtr _device = IntPtr.Zero;
     private static uint _frameId = 1;
@@ -163,19 +225,25 @@ public static class PenInjector
         return string.Join(";", parts);
     }
 
-    public static void Send(string state, double nx, double ny, double pressure, int tiltX, int tiltY, int twist, bool barrel, int monitorIndex)
+    private static POINT MapToMonitor(double nx, double ny, int monitorIndex)
+    {
+        if (_monitors.Count == 0) return new POINT { X = 0, Y = 0 };
+        int idx = Math.Max(0, Math.Min(monitorIndex, _monitors.Count - 1));
+        RECT mon = _monitors[idx];
+        nx = Math.Max(0.0, Math.Min(1.0, nx));
+        ny = Math.Max(0.0, Math.Min(1.0, ny));
+        return new POINT
+        {
+            X = mon.Left + (int)Math.Round(nx * (mon.Right - mon.Left - 1)),
+            Y = mon.Top + (int)Math.Round(ny * (mon.Bottom - mon.Top - 1))
+        };
+    }
+
+    public static void SendPen(string state, double nx, double ny, double pressure, int tiltX, int tiltY, int twist, bool barrel, bool eraser, int monitorIndex)
     {
         if (_device == IntPtr.Zero || _monitors.Count == 0) return;
 
-        int idx = Math.Max(0, Math.Min(monitorIndex, _monitors.Count - 1));
-        RECT mon = _monitors[idx];
-
-        nx = Math.Max(0.0, Math.Min(1.0, nx));
-        ny = Math.Max(0.0, Math.Min(1.0, ny));
-
-        int px = mon.Left + (int)Math.Round(nx * (mon.Right - mon.Left - 1));
-        int py = mon.Top + (int)Math.Round(ny * (mon.Bottom - mon.Top - 1));
-
+        POINT pt = MapToMonitor(nx, ny, monitorIndex);
         uint flags = POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE;
         uint pVal = 0;
 
@@ -232,15 +300,19 @@ public static class PenInjector
             pVal = 0;
         }
 
+        uint pFlags = PEN_FLAG_NONE;
+        if (barrel) pFlags |= PEN_FLAG_BARREL;
+        if (eraser) pFlags |= (PEN_FLAG_INVERTED | PEN_FLAG_ERASER);
+
         var info = new POINTER_TYPE_INFO[1];
         info[0].type = PT_PEN;
         info[0].penInfo.pointerInfo.pointerType = PT_PEN;
         info[0].penInfo.pointerInfo.pointerId = 1;
         info[0].penInfo.pointerInfo.frameId = _frameId++;
         info[0].penInfo.pointerInfo.pointerFlags = flags;
-        info[0].penInfo.pointerInfo.ptPixelLocation = new POINT { X = px, Y = py };
-        info[0].penInfo.pointerInfo.ptPixelLocationRaw = new POINT { X = px, Y = py };
-        info[0].penInfo.penFlags = barrel ? PEN_FLAG_BARREL : PEN_FLAG_NONE;
+        info[0].penInfo.pointerInfo.ptPixelLocation = pt;
+        info[0].penInfo.pointerInfo.ptPixelLocationRaw = pt;
+        info[0].penInfo.penFlags = pFlags;
         info[0].penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
         info[0].penInfo.pressure = pVal;
         info[0].penInfo.rotation = (uint)((twist % 360 + 360) % 360);
@@ -255,6 +327,87 @@ public static class PenInjector
                 Console.Error.WriteLine("InjectSyntheticPointerInput failed, Win32=" + Marshal.GetLastWin32Error() + " state=" + state + " flags=" + flags);
             }
         }
+    }
+
+    private static bool IsExtendedKey(ushort vk)
+    {
+        return vk == 0x21 || vk == 0x22 || vk == 0x23 || vk == 0x24 ||
+               vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28 ||
+               vk == 0x2D || vk == 0x2E || vk == 0xA3 || vk == 0xA5;
+    }
+
+    public static void SendKey(ushort vk, bool isUp)
+    {
+        var inp = new INPUT[1];
+        inp[0].type = INPUT_KEYBOARD;
+        inp[0].ki.wVk = vk;
+        inp[0].ki.dwFlags = (isUp ? KEYEVENTF_KEYUP : 0) | (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void SendKeyCombo(ushort[] vks)
+    {
+        if (vks == null || vks.Length == 0) return;
+        var inputs = new List<INPUT>();
+        for (int i = 0; i < vks.Length; i++)
+        {
+            var inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = vks[i];
+            inp.ki.dwFlags = IsExtendedKey(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0;
+            inputs.Add(inp);
+        }
+        for (int i = vks.Length - 1; i >= 0; i--)
+        {
+            var inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = vks[i];
+            inp.ki.dwFlags = KEYEVENTF_KEYUP | (IsExtendedKey(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0);
+            inputs.Add(inp);
+        }
+        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void SendMouse(string action, string button, double nx, double ny, int monitorIndex, int wheelDelta)
+    {
+        var inp = new INPUT[1];
+        inp[0].type = INPUT_MOUSE;
+
+        if (action == "wheel")
+        {
+            inp[0].mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inp[0].mi.mouseData = unchecked((uint)wheelDelta);
+            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            return;
+        }
+
+        POINT pt = MapToMonitor(nx, ny, monitorIndex);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+        int absX = (int)Math.Round(((pt.X - vx) * 65535.0) / Math.Max(1, vw - 1));
+        int absY = (int)Math.Round(((pt.Y - vy) * 65535.0) / Math.Max(1, vh - 1));
+
+        uint flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        if (action == "down")
+        {
+            if (button == "left") flags |= MOUSEEVENTF_LEFTDOWN;
+            else if (button == "right") flags |= MOUSEEVENTF_RIGHTDOWN;
+            else if (button == "middle") flags |= MOUSEEVENTF_MIDDLEDOWN;
+        }
+        else if (action == "up")
+        {
+            if (button == "left") flags |= MOUSEEVENTF_LEFTUP;
+            else if (button == "right") flags |= MOUSEEVENTF_RIGHTUP;
+            else if (button == "middle") flags |= MOUSEEVENTF_MIDDLEUP;
+        }
+
+        inp[0].mi.dx = Math.Max(0, Math.Min(65535, absX));
+        inp[0].mi.dy = Math.Max(0, Math.Min(65535, absY));
+        inp[0].mi.dwFlags = flags;
+        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
     }
 }
 "@
@@ -272,15 +425,54 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         continue
     }
     $parts = $line.Split(',')
-    if ($parts.Length -lt 9) { continue }
-    $state = $parts[0]
-    $nx = [double]::Parse($parts[1], $inv)
-    $ny = [double]::Parse($parts[2], $inv)
-    $pr = [double]::Parse($parts[3], $inv)
-    $tx = [int]::Parse($parts[4], $inv)
-    $ty = [int]::Parse($parts[5], $inv)
-    $tw = [int]::Parse($parts[6], $inv)
-    $br = ($parts[7] -eq "1")
-    $mi = [int]::Parse($parts[8], $inv)
-    [PenInjector]::Send($state, $nx, $ny, $pr, $tx, $ty, $tw, $br, $mi)
+    if ($parts.Length -lt 2) { continue }
+    $cmd = $parts[0]
+
+    if ($cmd -eq "k") {
+        # k,down,16 | k,up,16 | k,tap,17+90
+        $act = $parts[1]
+        if ($act -eq "down" -and $parts.Length -ge 3) {
+            [PenInjector]::SendKey([ushort]::Parse($parts[2], $inv), $false)
+        } elseif ($act -eq "up" -and $parts.Length -ge 3) {
+            [PenInjector]::SendKey([ushort]::Parse($parts[2], $inv), $true)
+        } elseif ($act -eq "tap" -and $parts.Length -ge 3) {
+            $rawVks = $parts[2].Split('+')
+            $vks = New-Object ushort[] $rawVks.Length
+            for ($i = 0; $i -lt $rawVks.Length; $i++) {
+                $vks[$i] = [ushort]::Parse($rawVks[$i], $inv)
+            }
+            [PenInjector]::SendKeyCombo($vks)
+        }
+        continue
+    }
+
+    if ($cmd -eq "m") {
+        # m,wheel,120 | m,move,nx,ny,mon | m,down,middle,nx,ny,mon | m,up,middle,nx,ny,mon
+        $act = $parts[1]
+        if ($act -eq "wheel" -and $parts.Length -ge 3) {
+            [PenInjector]::SendMouse("wheel", "", 0, 0, 0, [int]::Parse($parts[2], $inv))
+        } elseif ($act -eq "move" -and $parts.Length -ge 5) {
+            [PenInjector]::SendMouse("move", "", [double]::Parse($parts[2], $inv), [double]::Parse($parts[3], $inv), [int]::Parse($parts[4], $inv), 0)
+        } elseif (($act -eq "down" -or $act -eq "up") -and $parts.Length -ge 6) {
+            [PenInjector]::SendMouse($act, $parts[2], [double]::Parse($parts[3], $inv), [double]::Parse($parts[4], $inv), [int]::Parse($parts[5], $inv), 0)
+        }
+        continue
+    }
+
+    # Backward-compatible pen packet: either "p,state,..." or "state,..."
+    $offset = 0
+    if ($cmd -eq "p") { $offset = 1 }
+    if ($parts.Length -lt ($offset + 9)) { continue }
+
+    $state = $parts[$offset]
+    $nx = [double]::Parse($parts[$offset + 1], $inv)
+    $ny = [double]::Parse($parts[$offset + 2], $inv)
+    $pr = [double]::Parse($parts[$offset + 3], $inv)
+    $tx = [int]::Parse($parts[$offset + 4], $inv)
+    $ty = [int]::Parse($parts[$offset + 5], $inv)
+    $tw = [int]::Parse($parts[$offset + 6], $inv)
+    $br = ($parts[$offset + 7] -eq "1")
+    $mi = [int]::Parse($parts[$offset + 8], $inv)
+    $er = ($parts.Length -ge ($offset + 10)) -and ($parts[$offset + 9] -eq "1")
+    [PenInjector]::SendPen($state, $nx, $ny, $pr, $tx, $ty, $tw, $br, $er, $mi)
 }
