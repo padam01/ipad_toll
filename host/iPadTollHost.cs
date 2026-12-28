@@ -638,8 +638,8 @@ namespace iPadTollHost
                 string ffmpeg = FindFfmpeg();
                 if (ffmpeg == null)
                 {
-                    Console.WriteLine("[PortableVideo] ffmpeg.exe nincs jelen -> beepitett BitBlt+JPEG stream indul (0 letoltes).");
-                    StartJpegStream(monitorIndex, Math.Min(fps, 45), 72);
+                    Console.WriteLine("[PortableVideo] ffmpeg.exe nincs jelen -> optimalizalt BitBlt+JPEG stream indul (0 letoltes).");
+                    StartJpegStream(monitorIndex, Math.Min(fps, 60), 60);
                     return;
                 }
 
