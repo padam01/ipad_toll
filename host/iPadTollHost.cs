@@ -739,33 +739,48 @@ namespace iPadTollHost
 
         private static void ServeHttpFile(NetworkStream stream, string urlPath)
         {
-            string filePath = null;
-            if (urlPath == "/" || urlPath == "/ipad") filePath = Path.Combine(_publicDir, "ipad.html");
-            else if (urlPath == "/sender") filePath = Path.Combine(_publicDir, "sender.html");
+            string resName = "ipad.html";
+            if (urlPath == "/sender") resName = "sender.html";
+            else if (urlPath == "/manifest.json") resName = "manifest.json";
+            else if (urlPath != "/" && urlPath != "/ipad")
+            {
+                resName = urlPath.TrimStart('/');
+            }
+
+            byte[] body = null;
+            string filePath = Path.Combine(_publicDir, resName.Replace('/', Path.DirectorySeparatorChar));
+            if (Directory.Exists(_publicDir) && File.Exists(filePath))
+            {
+                body = File.ReadAllBytes(filePath);
+            }
             else
             {
-                string rel = urlPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-                string cand = Path.GetFullPath(Path.Combine(_publicDir, rel));
-                if (cand.StartsWith(Path.GetFullPath(_publicDir)) && File.Exists(cand))
+                using (Stream rs = typeof(Program).Assembly.GetManifestResourceStream(resName))
                 {
-                    filePath = cand;
+                    if (rs != null)
+                    {
+                        using (var ms = new MemoryStream())
+                        {
+                            rs.CopyTo(ms);
+                            body = ms.ToArray();
+                        }
+                    }
                 }
             }
 
-            if (filePath == null || !File.Exists(filePath))
+            if (body == null)
             {
                 byte[] notFound = Encoding.UTF8.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot found");
                 stream.Write(notFound, 0, notFound.Length);
                 return;
             }
 
-            string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            string ext = Path.GetExtension(resName).ToLowerInvariant();
             string mime = ext == ".html" ? "text/html; charset=utf-8"
                         : ext == ".json" ? "application/json; charset=utf-8"
                         : ext == ".js" ? "application/javascript; charset=utf-8"
                         : "application/octet-stream";
 
-            byte[] body = File.ReadAllBytes(filePath);
             byte[] head = Encoding.UTF8.GetBytes(
                 "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
             stream.Write(head, 0, head.Length);
