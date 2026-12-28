@@ -1,5 +1,6 @@
 certs/
 node_modules/
+*.exe
 ios_client/build/
 ios_client/Payload/
 ios_client/*.xcodeproj/
