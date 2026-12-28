@@ -16,7 +16,7 @@ enum PressureMode: String, CaseIterable, Identifiable {
 }
 
 enum FingerGestureMode: String, CaseIterable, Identifiable {
-    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Pan/Zoom)"
+    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)"
     case localLoupe = "Helyi képernyő nagyítás"
 
     var id: String { rawValue }
@@ -133,13 +133,13 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         oneFingerPan.delegate = self
         addGestureRecognizer(oneFingerPan)
 
-        // 4. 2-Finger Pan = Blender Pan (Shift+MMB) or local pan
-        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
-        twoFingerPan.minimumNumberOfTouches = 2
-        twoFingerPan.maximumNumberOfTouches = 2
-        twoFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        twoFingerPan.delegate = self
-        addGestureRecognizer(twoFingerPan)
+        // 4. 3-Finger Pan = Blender Pan (Shift+MMB) or local pan
+        let threeFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleThreeFingerPan(_:)))
+        threeFingerPan.minimumNumberOfTouches = 3
+        threeFingerPan.maximumNumberOfTouches = 3
+        threeFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        threeFingerPan.delegate = self
+        addGestureRecognizer(threeFingerPan)
 
         // 4. 2-Finger Tap = Undo (Ctrl+Z)
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
@@ -235,7 +235,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
-    @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+    @objc private func handleThreeFingerPan(_ recognizer: UIPanGestureRecognizer) {
         if fingerGestureMode == .blenderViewport {
             let loc = recognizer.location(in: self)
             switch recognizer.state {

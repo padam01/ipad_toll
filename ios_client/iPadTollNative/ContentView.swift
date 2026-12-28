@@ -314,7 +314,7 @@ struct ContentView: View {
                                     Text(g.rawValue).tag(g.rawValue)
                                 }
                             }
-                            Text("1 ujj húzás: Blender Orbit (MMB) · 2 ujj húzás: Pan · 2 ujj csípés: Zoom · 2/3 ujj koppintás: Undo/Redo")
+                            Text("1 ujj húzás: Blender Orbit (MMB) · 2 ujj csípés: Zoom · 3 ujj húzás: Pan · 2/3 ujj koppintás: Undo/Redo")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
