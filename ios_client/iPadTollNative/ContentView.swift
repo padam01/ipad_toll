@@ -48,6 +48,7 @@ struct ContentView: View {
     @State private var blenderMode: BlenderWorkspaceMode = .sculpt
     @AppStorage("pressureModeRaw") private var pressureModeRaw: String = PressureMode.auto.rawValue
     @AppStorage("pressureGamma") private var pressureGamma: Double = 1.0
+    @AppStorage("allowFingerDraw") private var allowFingerDraw: Bool = false
     @AppStorage("fingerGestureRaw") private var fingerGestureRaw: String = FingerGestureMode.blenderViewport.rawValue
     @AppStorage("doubleTapRaw") private var doubleTapRaw: String = PencilDoubleTapAction.toggleEraser.rawValue
     @AppStorage("squeezeRaw") private var squeezeRaw: String = PencilSqueezeAction.toggleOrbit.rawValue
@@ -126,6 +127,7 @@ struct ContentView: View {
                     toolMode: toolMode,
                     pressureMode: pressureMode,
                     pressureGamma: pressureGamma,
+                    allowFingerDraw: allowFingerDraw,
                     fingerGestureMode: fingerGestureMode,
                     doubleTapAction: doubleTapAction,
                     squeezeAction: squeezeAction,
@@ -309,12 +311,15 @@ struct ContentView: View {
                                 .foregroundColor(.secondary)
                         }
                         Section("Ujjmozdulatok (Orbit & Zoom)") {
+                            Toggle("Rajzolás / kattintás ujjal és Pencillel is", isOn: $allowFingerDraw)
                             Picker("Ujj gesztusok", selection: $fingerGestureRaw) {
                                 ForEach(FingerGestureMode.allCases) { g in
                                     Text(g.rawValue).tag(g.rawValue)
                                 }
                             }
-                            Text("1 ujj húzás: Blender Orbit (MMB) · 2 ujj csípés: Zoom · 3 ujj húzás: Pan · 2/3 ujj koppintás: Undo/Redo")
+                            Text(allowFingerDraw
+                                 ? "1 ujj: rajzolás/kattintás · 2 ujj csípés: Zoom · 3 ujj húzás: Pan · Orbit: ExpressKeys gombbal"
+                                 : "1 ujj húzás: Blender Orbit (MMB) · 2 ujj csípés: Zoom · 3 ujj húzás: Pan · 2/3 ujj koppintás: Undo/Redo")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -704,6 +709,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     let toolMode: PenToolMode
     let pressureMode: PressureMode
     let pressureGamma: Double
+    let allowFingerDraw: Bool
     let fingerGestureMode: FingerGestureMode
     let doubleTapAction: PencilDoubleTapAction
     let squeezeAction: PencilSqueezeAction
@@ -725,6 +731,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         v.toolMode = toolMode
         v.pressureMode = pressureMode
         v.pressureGamma = pressureGamma
+        v.allowFingerDraw = allowFingerDraw
         v.fingerGestureMode = fingerGestureMode
         v.doubleTapAction = doubleTapAction
         v.squeezeAction = squeezeAction
@@ -740,6 +747,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         uiView.toolMode = toolMode
         uiView.pressureMode = pressureMode
         uiView.pressureGamma = pressureGamma
+        uiView.allowFingerDraw = allowFingerDraw
         uiView.fingerGestureMode = fingerGestureMode
         uiView.doubleTapAction = doubleTapAction
         uiView.squeezeAction = squeezeAction

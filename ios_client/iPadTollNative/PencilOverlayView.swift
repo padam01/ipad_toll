@@ -65,6 +65,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
     var pressureMode: PressureMode = .auto
     var pressureGamma: Double = 1.0
+    var allowFingerDraw: Bool = false
     var fingerGestureMode: FingerGestureMode = .blenderViewport
     var doubleTapAction: PencilDoubleTapAction = .toggleEraser
     var squeezeAction: PencilSqueezeAction = .toggleOrbit
@@ -221,7 +222,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             }
             return
         }
-        guard fingerGestureMode == .blenderViewport else { return }
+        guard !allowFingerDraw, fingerGestureMode == .blenderViewport else { return }
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
@@ -380,8 +381,18 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
+    private func acceptedTouch(in touches: Set<UITouch>) -> UITouch? {
+        if let pencil = touches.first(where: { $0.type == .pencil }) {
+            return pencil
+        }
+        if allowFingerDraw, let finger = touches.first(where: { $0.type == .direct }) {
+            return finger
+        }
+        return nil
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        guard let touch = acceptedTouch(in: touches) else { return }
         isContact = true
         let loc = touch.preciseLocation(in: self)
         updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
@@ -406,7 +417,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        guard let touch = acceptedTouch(in: touches) else { return }
         if isModalAdjust || toolMode == .middleMouse || toolMode == .rightMouse {
             let loc = touch.preciseLocation(in: self)
             updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
@@ -425,7 +436,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        guard let touch = acceptedTouch(in: touches) else { return }
         isContact = false
         let loc = touch.preciseLocation(in: self)
         updateCursor(at: loc, contact: false, visible: true, scale: 1.0)
@@ -453,7 +464,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        guard let touch = acceptedTouch(in: touches) else { return }
         isContact = false
         let loc = touch.preciseLocation(in: self)
         updateCursor(at: loc, contact: false, visible: false, scale: 1.0)
