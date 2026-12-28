@@ -1,13 +1,13 @@
 # iPadTollNative (Natív iPadOS alkalmazás)
 
-Ez a natív SwiftUI + UIKit iPadOS kliens közvetlenül az Apple **`UIHoverGestureRecognizer`** és **`UITouch` (240 Hz, `preciseLocation`, `force`, `altitudeAngle`, `azimuthAngle`)** API-ját használja, így **nincs Safari WebKit korlát** – a Hover, Nyomás és Dőlés garantáltan működik.
+Natív SwiftUI + UIKit iPadOS kliens közvetlen **`UIHoverGestureRecognizer`**, **`UITouch` (240 Hz)** és **`AVSampleBufferDisplayLayer` (VideoToolbox H.264)** dekóderrel.
 
-## Fordítás és telepítés iPadre (Mac + Xcode szükséges)
-1. Nyiss **Xcode**-ot Mac-en → **Create New Project** → **iOS** → **App** (Interface: `SwiftUI`, Language: `Swift`, Név: `iPadTollNative`, Minimum Deployments: `iPadOS 16.4+`).
-2. Másold be a projektbe az `ios_client/iPadTollNative/` mappa fájljait:
-   - `iPadTollNativeApp.swift`
-   - `ContentView.swift`
-   - `PencilOverlayView.swift`
-   - `Info.plist` (vagy add hozzá a Target `Info` fülén az `App Transport Security Settings -> Allow Arbitrary Loads = YES` és `Allow Local Networking = YES` kulcsokat).
-3. Csatlakoztasd az iPadet USB-n, válaszd ki célként (*Signing & Capabilities* alatt saját ingyenes Apple ID-val is aláírható), és nyomj **Run (Cmd+R)**-t.
-4. A Windows PC-n futtasd `npm start`-ot és a `http://localhost:8080/sender` oldalon indítsd el a képernyőmegosztást, majd az iPad appban add meg a PC LAN IP címét!
+## Telepítés Windows-ról (Mac nélkül)
+1. Töltsd le az **`iPadTollNative-unsigned.ipa`** fájlt a GitHub **Releases** oldaláról (vagy a GitHub Actions *Artifacts* részből).
+2. Telepítsd fel az iPadre **SideStore** (ajánlott, PC nélkül automatikusan megújítja a 7 napot), **AltStore** vagy **Sideloadly** használatával.
+3. Az iPaden kapcsold be: **Beállítások → Adatvédelem és biztonság → Fejlesztői mód**, valamint hagyd jóvá a tanúsítványt (**Általános → VPN és eszközkezelés**).
+4. A Windows PC-n indítsd el a `start_fast.bat`-ot, az iPad appban add meg a kiírt LAN IP címet, és nyomj **Csatlakozás**-t.
+
+## Fejlesztői fordítás Mac-en (opcionális)
+1. `cd ios_client && xcodegen generate`
+2. Nyisd meg az `iPadTollNative.xcodeproj` projektet Xcode-ban és futtasd (`Cmd+R`).
