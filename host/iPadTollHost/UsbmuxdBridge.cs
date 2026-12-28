@@ -181,7 +181,9 @@ public sealed class UsbmuxdBridge : IDisposable
 
             await SendPlistPacketAsync(stream, connectPlist, ct);
             string? reply = await ReadPlistPacketAsync(stream, ct);
-            if (reply == null || !reply.Contains("<key>Number</key><integer>0</integer>", StringComparison.Ordinal))
+            // Apple Mobile Device Service pretty-prints the Result plist, so Number and the
+            // integer sit on separate lines. A compact substring check treats success as failure.
+            if (reply == null || !Regex.IsMatch(reply, @"<key>Number</key>\s*<integer>0</integer>"))
             {
                 tcp.Dispose();
                 return false;

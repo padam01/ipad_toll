@@ -57,6 +57,7 @@ struct ContentView: View {
     @State private var zenMode = false
     @State private var fingerLocked = false
     @State private var showSettings = false
+    @State private var settingsSheetLocked = false
     @State private var showNumpad = false
     @State private var showPieMenu = false
     @State private var pieMenuOrigin: CGPoint = .zero
@@ -172,11 +173,10 @@ struct ContentView: View {
     private func configureUsbCallbacks() {
         usbManager.onUsbStateChanged = { isUsb in
             if isUsb {
-                activeTransport = .usb
-                statusText = "USB-C csatlakozva"
-                connectError = nil
+                // A kábel csak felajánlja az USB-C módot. A csatlakozóképernyőn
+                // a webcím melletti gombbal lehet belépni, Wi-Fi közben nem váltunk át magunktól.
                 if !connected {
-                    connected = true
+                    connectError = nil
                 }
             } else if connected && activeTransport == .usb {
                 disconnectAndResetSession()
@@ -184,9 +184,11 @@ struct ContentView: View {
             }
         }
         usbManager.onBinaryFrame = { data in
+            guard connected, activeTransport == .usb else { return }
             videoRef?.ingestExternalBinaryPacket(data)
         }
         usbManager.onTextMessage = { text in
+            guard connected, activeTransport == .usb else { return }
             videoRef?.ingestExternalControlMessage(text)
             overlayRef?.ingestExternalControlMessage(text)
         }
@@ -201,7 +203,7 @@ struct ContentView: View {
                     .font(.system(size: 44))
                     .foregroundColor(.cyan)
 
-                Text("iPad Toll v2.1 — Wacom / Astropad Mód")
+                Text("iPad Toll v2.1.1 — Wacom / Astropad Mód")
                     .font(.title.bold())
 
                 Text("TLS 1.3 QR Párosítás · USB-C (<1 ms) · HEVC/H.264 · 240Hz Bináris Toll · Pie Menü · Numpad")
@@ -209,39 +211,6 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
-
-                usbConnectCard
-
-                // USB-C live banner
-                if usbManager.isUsbConnected {
-                    Button {
-                        activeTransport = .usb
-                        connectError = nil
-                        connected = true
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "cable.connector.horizontal")
-                                .font(.title3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("USB-C Windows PC észlelve!")
-                                    .font(.subheadline.bold())
-                                Text("1 koppintás — PIN és Wi-Fi nélkül (<1 ms)")
-                                    .font(.caption)
-                            }
-                            Spacer()
-                            Text("Csatlakozás")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.22), in: Capsule())
-                        }
-                        .foregroundColor(.white)
-                        .padding(12)
-                        .frame(maxWidth: 484)
-                        .background(Color.green.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
-                }
 
                 // Prominent QR Code Pairing Button
                 Button {
@@ -392,13 +361,13 @@ struct ContentView: View {
 
                 // Manual IP, Port, PIN & TLS Entry
                 VStack(spacing: 10) {
-                    HStack(spacing: 10) {
-                        TextField("PC IP cím (pl. 192.168.1.50)", text: $pcHost)
+                    HStack(alignment: .center, spacing: 10) {
+                        TextField("PC webcím / IP (pl. 192.168.1.50)", text: $pcHost)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numbersAndPunctuation)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(width: 230)
+                            .frame(minWidth: 180, maxWidth: 230)
                             .onChange(of: pcHost) { _ in connectError = nil }
 
                         TextField("Port", text: $pcPort)
@@ -406,7 +375,7 @@ struct ContentView: View {
                             .keyboardType(.numberPad)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(width: 80)
+                            .frame(width: 72)
                             .onChange(of: pcPort) { _ in connectError = nil }
 
                         TextField("6 jegyű PIN", text: $pcPin)
@@ -414,8 +383,10 @@ struct ContentView: View {
                             .keyboardType(.numberPad)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(width: 118)
+                            .frame(width: 108)
                             .onChange(of: pcPin) { _ in connectError = nil }
+
+                        usbAddressButton
                     }
 
                     HStack(spacing: 12) {
@@ -441,7 +412,9 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                     }
                 }
-                .frame(maxWidth: 484)
+                .frame(maxWidth: 620)
+
+                usbConnectCard
 
                 Button("Csatlakozás") {
                     validateAndConnectWifi()
@@ -454,12 +427,33 @@ struct ContentView: View {
         }
     }
 
+    private var usbAddressButton: some View {
+        Button {
+            connectOverUsb()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "cable.connector.horizontal")
+                Text("USB-C")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                (usbManager.isUsbConnected ? Color.green : Color.cyan).opacity(usbManager.isUsbConnected ? 0.9 : 0.55),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("USB-C csatlakozás")
+    }
+
     private var usbConnectCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "cable.connector.horizontal")
                     .foregroundColor(usbManager.isUsbConnected ? .green : .cyan)
-                Text("USB-C csatlakozás")
+                Text("USB-C a webcím mellett")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Text(usbStatusLabel)
@@ -470,12 +464,12 @@ struct ContentView: View {
             Text("1. A PC-n fusson az iPadTollPortable.exe, és legyen telepítve az Apple Devices vagy az iTunes.")
             Text("2. Dugd össze az iPadet és a PC-t USB-C kábellel.")
             Text("3. Az iPaden fogadd el: „Megbízol ebben a számítógépben?”")
-            Text("4. Hagyd nyitva ezt az appot. A kapcsolat PIN és Wi-Fi nélkül magától létrejön, a HUD-on zöld USB-C jelvény látszik.")
+            Text("4. A webcím mellett koppints az USB-C gombra. PIN és Wi-Fi nem kell.")
         }
         .font(.caption)
         .foregroundColor(.secondary)
         .padding(12)
-        .frame(maxWidth: 484, alignment: .leading)
+        .frame(maxWidth: 620, alignment: .leading)
         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -745,6 +739,7 @@ struct ContentView: View {
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showSettings) {
             settingsSheet
+                .interactiveDismissDisabled(settingsSheetLocked)
         }
         .sheet(isPresented: $showKeyEditor) {
             ExpressKeyEditorSheet(
@@ -1090,7 +1085,9 @@ struct ContentView: View {
                     }
 
                     if pressureMode != .off {
-                        PressureCurveEditorView(curve: $pressureCurve)
+                        PressureCurveEditorView(curve: $pressureCurve) { locked in
+                            settingsSheetLocked = locked
+                        }
                     }
                 }
 
@@ -1279,6 +1276,7 @@ struct ContentView: View {
         activeToken = savedPCStore.token(for: host, port: payload.port)
         activeTransport = .wifi
         connectError = nil
+        usbManager.disconnectActiveClient()
 
         savedPCStore.upsert(
             name: host,
@@ -1303,7 +1301,21 @@ struct ContentView: View {
         activeToken = pc.token
         activeTransport = .wifi
         connectError = nil
+        usbManager.disconnectActiveClient()
         resetTransientSessionState()
+        connected = true
+    }
+
+    private func connectOverUsb() {
+        guard usbManager.isUsbConnected else {
+            connectError = usbManager.listenError
+                ?? "Az USB-C még nem él. Dugd össze a kábelt, a PC-n fusson az iPad Toll, és fogadd el a megbízást."
+            return
+        }
+        activeTransport = .usb
+        connectError = nil
+        resetTransientSessionState()
+        statusText = "USB-C csatlakozva"
         connected = true
     }
 
@@ -1340,6 +1352,7 @@ struct ContentView: View {
         activeToken = savedPCStore.token(for: trimmedHost, port: portNum)
         activeTransport = .wifi
         connectError = nil
+        usbManager.disconnectActiveClient()
 
         savedPCStore.upsert(
             name: trimmedHost,
