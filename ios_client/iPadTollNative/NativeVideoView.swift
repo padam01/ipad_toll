@@ -238,7 +238,7 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> NativeH264View {
         let v = NativeH264View()
         v.onError = onError
-        v.onAspect = onAspect
+        v.onVideoAspect = onAspect
         v.connect(host: host, port: port, monitor: monitor)
         return v
     }
