@@ -34,6 +34,47 @@ public sealed class VideoPipeline : IDisposable
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
+    private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+    private const uint TIMER_ALL_ACCESS = 0x001F0003;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWaitableTimerEx(IntPtr lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetWaitableTimer(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, bool fResume);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private static void PaceFrame(Stopwatch frameSw, int frameIntervalMs, IntPtr timer)
+    {
+        long remainMs = frameIntervalMs - frameSw.ElapsedMilliseconds;
+        if (remainMs <= 0) return;
+
+        if (timer != IntPtr.Zero)
+        {
+            // Negative due time is relative, in 100 ns units.
+            long due = -remainMs * 10_000L;
+            if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+            {
+                WaitForSingleObject(timer, (uint)remainMs + 2);
+                return;
+            }
+        }
+
+        while (frameSw.ElapsedMilliseconds < frameIntervalMs)
+            Thread.SpinWait(32);
+    }
+
     private readonly Action<byte[], bool> _broadcastFrame;
     private readonly Func<bool> _hasViewers;
     private readonly Action<string, string> _emitDiagnostic;
@@ -158,6 +199,14 @@ public sealed class VideoPipeline : IDisposable
     {
         lock (_lock)
         {
+            // USB connect sends start-stream twice. Restarting the encoder for the
+            // same settings stalls the picture for about a second and drops FPS.
+            if (_cts != null && _workerTask is { IsCompleted: false } && SameSettings(_currentSettings, settings))
+            {
+                RequestKeyframe();
+                return;
+            }
+
             StopLocked();
             _currentSettings = settings;
             NativeInput.SetCrop(settings.Crop);
@@ -166,6 +215,17 @@ public sealed class VideoPipeline : IDisposable
             ActiveBitrateMbps = settings.Mbps;
             _workerTask = Task.Run(() => RunPipelineLoop(settings, ct), ct);
         }
+    }
+
+    private static bool SameSettings(StreamSettings current, StreamSettings next)
+    {
+        return current.Monitor == next.Monitor
+            && current.Fps == next.Fps
+            && current.Mbps == next.Mbps
+            && current.ShowCursor == next.ShowCursor
+            && current.Crop == next.Crop
+            && string.Equals(current.Codec, next.Codec, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(current.Preset, next.Preset, StringComparison.OrdinalIgnoreCase);
     }
 
     public void Stop()
@@ -195,6 +255,21 @@ public sealed class VideoPipeline : IDisposable
 
     private void RunPipelineLoop(StreamSettings cfg, CancellationToken ct)
     {
+        // Windows default timer granularity is ~15.6 ms, which capped a 60 FPS
+        // target near 45 FPS even when each frame only cost a few milliseconds.
+        timeBeginPeriod(1);
+        try
+        {
+            RunPipelineLoopCore(cfg, ct);
+        }
+        finally
+        {
+            timeEndPeriod(1);
+        }
+    }
+
+    private void RunPipelineLoopCore(StreamSettings cfg, CancellationToken ct)
+    {
         int fps = Math.Clamp(cfg.Fps, 10, 120);
         int targetMbps = cfg.Preset switch
         {
@@ -216,29 +291,27 @@ public sealed class VideoPipeline : IDisposable
             return;
         }
 
-        // Try DXGI + MediaFoundation MFT (HEVC/H.264) first
+        // NVENC H.264 first: the pre-v2 path used h264_nvenc, and the Intel HEVC MFT
+        // cannot hold that frame time. Explicit HEVC stays on Media Foundation.
         bool mfStarted = false;
         try
         {
             mfStarted = DxgiCom.MFStartup(DxgiCom.MF_VERSION, DxgiCom.MFSTARTUP_LITE) == DxgiCom.S_OK;
-            if (mfStarted)
+            using var dup = DxgiDuplicator.TryCreate(mon, cropX, cropY, cropW, cropH);
+            using IFrameEncoder? enc = dup != null ? CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec) : null;
+
+            if (dup != null && enc != null)
             {
-                using var dup = DxgiDuplicator.TryCreate(mon, cropX, cropY, cropW, cropH);
-                using var enc = dup != null ? MfVideoEncoder.TryCreate(cropW, cropH, fps, targetMbps, cfg.Codec) : null;
-
-                if (dup != null && enc != null)
+                ActiveEncoder = enc.EncoderName;
+                ActiveCodec = enc.IsHevc ? "hevc" : "h264";
+                HostLog.Info($"[Video] DXGI elindult: {enc.EncoderName} ({ActiveCodec}) {cropW}x{cropH}@{fps}fps {targetMbps}Mbps");
+                if (!enc.IsHardware)
                 {
-                    ActiveEncoder = enc.EncoderName;
-                    ActiveCodec = enc.IsHevc ? "hevc" : "h264";
-                    HostLog.Info($"[Video] DXGI+MF elindult: {enc.EncoderName} ({ActiveCodec}) {cropW}x{cropH}@{fps}fps {targetMbps}Mbps");
-                    if (!enc.IsHardware)
-                    {
-                        _emitDiagnostic("encoder_fallback", $"Hardveres GPU enkóder nem elérhető, szoftveres {enc.EncoderName} fut.");
-                    }
-
-                    RunDxgiMfLoop(dup, enc, mon, cropX, cropY, cropW, cropH, fps, targetMbps, cfg.ShowCursor, ct);
-                    return;
+                    _emitDiagnostic("encoder_fallback", $"Hardveres GPU enkóder nem elérhető, szoftveres {enc.EncoderName} fut.");
                 }
+
+                RunDxgiMfLoop(dup, enc, mon, cropX, cropY, cropW, cropH, fps, targetMbps, cfg.ShowCursor, ct);
+                return;
             }
         }
         catch (OperationCanceledException) { return; }
@@ -274,7 +347,7 @@ public sealed class VideoPipeline : IDisposable
         try
         {
             mfStarted = DxgiCom.MFStartup(DxgiCom.MF_VERSION, DxgiCom.MFSTARTUP_LITE) == DxgiCom.S_OK;
-            using var enc = mfStarted ? MfVideoEncoder.TryCreate(cropW, cropH, fps, targetMbps, cfg.Codec) : null;
+            using IFrameEncoder? enc = CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec);
             if (enc != null)
             {
                 ActiveEncoder = enc.EncoderName;
@@ -300,8 +373,20 @@ public sealed class VideoPipeline : IDisposable
         RunGdiJpegLoop(mon, cropX, cropY, cropW, cropH, Math.Min(fps, 60), cfg.Preset, cfg.ShowCursor, ct);
     }
 
+    private static IFrameEncoder? CreateEncoder(int width, int height, int fps, int mbps, string codecPref)
+    {
+        bool hevcOnly = codecPref.Equals("hevc", StringComparison.OrdinalIgnoreCase);
+        if (!hevcOnly)
+        {
+            var nvenc = NvencH264Encoder.TryCreate(width, height, fps, mbps);
+            if (nvenc != null) return nvenc;
+            HostLog.Info("[Video] NVENC nem elerheto, Media Foundation kovetkezik.");
+        }
+        return MfVideoEncoder.TryCreate(width, height, fps, mbps, codecPref);
+    }
+
     private void RunGdiMfLoop(
-        MfVideoEncoder enc,
+        IFrameEncoder enc,
         MonitorInfo mon,
         int cropX, int cropY, int cropW, int cropH,
         int fps,
@@ -457,7 +542,7 @@ public sealed class VideoPipeline : IDisposable
 
     private void RunDxgiMfLoop(
         DxgiDuplicator dup,
-        MfVideoEncoder enc,
+        IFrameEncoder enc,
         MonitorInfo mon,
         int cropX, int cropY, int cropW, int cropH,
         int fps,
@@ -473,11 +558,15 @@ public sealed class VideoPipeline : IDisposable
         long sampleIndex = 0;
         long frameDurationHns = 10_000_000L / fps;
         int consecutiveEncodeMisses = 0;
+        bool haveDesktopFrame = false;
 
         double currentMbps = targetMbps;
         int stableSeconds = 0;
         var abrTimer = Stopwatch.StartNew();
+        IntPtr paceTimer = CreateWaitableTimerEx(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 
+        try
+        {
         while (!ct.IsCancellationRequested)
         {
             if (!_hasViewers())
@@ -492,7 +581,11 @@ public sealed class VideoPipeline : IDisposable
             bool forceKey = Interlocked.Exchange(ref _forceKeyframeFlag, 0) != 0;
             if (forceKey) enc.ForceKeyframe();
 
-            DxgiAcquireStatus status = dup.AcquireNv12Frame(nv12Buf, frameIntervalMs, showCursor, mon.Left + cropX, mon.Top + cropY);
+            // After the first desktop frame, poll without waiting. A timed wait inside
+            // AcquireNextFrame was stretching to ~15-20 ms on this machine and pulled
+            // the stream down to the mid-30 FPS range whenever the desktop was idle.
+            int acquireWaitMs = haveDesktopFrame ? 0 : Math.Min(16, frameIntervalMs);
+            DxgiAcquireStatus status = dup.AcquireNv12Frame(nv12Buf, acquireWaitMs, showCursor, mon.Left + cropX, mon.Top + cropY);
             if (status == DxgiAcquireStatus.AccessLost)
             {
                 HostLog.Info("[Video] DXGI ACCESS_LOST — újranyitás...");
@@ -507,7 +600,14 @@ public sealed class VideoPipeline : IDisposable
 
             if (status == DxgiAcquireStatus.Timeout && !forceKey)
             {
-                continue;
+                // Desktop Duplication reports a timeout when the screen did not change.
+                // Skipping those ticks made the stream fall to a few FPS between strokes.
+                // Re-encode the last captured frame so the cadence stays at the target rate.
+                if (!haveDesktopFrame) continue;
+            }
+            else if (status == DxgiAcquireStatus.Ok)
+            {
+                haveDesktopFrame = true;
             }
 
             var encSw = Stopwatch.StartNew();
@@ -576,8 +676,12 @@ public sealed class VideoPipeline : IDisposable
                 abrTimer.Restart();
             }
 
-            int remain = frameIntervalMs - (int)totalSw.ElapsedMilliseconds;
-            if (remain > 1) Thread.Sleep(remain);
+            PaceFrame(totalSw, frameIntervalMs, paceTimer);
+        }
+        }
+        finally
+        {
+            if (paceTimer != IntPtr.Zero) CloseHandle(paceTimer);
         }
     }
 
@@ -883,13 +987,18 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             byte* yPlane = dst;
             byte* uvPlane = dst + uvOffset;
 
-            for (int y = 0; y < height; y += 2)
+            nint bgraAddr = (nint)bgra;
+            nint yAddr = (nint)yPlane;
+            nint uvAddr = (nint)uvPlane;
+            int pairs = height / 2;
+            Parallel.For(0, pairs, pair =>
             {
-                byte* row0 = bgra + y * rowPitch;
-                byte* row1 = bgra + (y + 1) * rowPitch;
-                byte* yRow0 = yPlane + y * width;
-                byte* yRow1 = yPlane + (y + 1) * width;
-                byte* uvRow = uvPlane + (y >> 1) * width;
+                int y = pair * 2;
+                byte* row0 = (byte*)bgraAddr + y * rowPitch;
+                byte* row1 = (byte*)bgraAddr + (y + 1) * rowPitch;
+                byte* yRow0 = (byte*)yAddr + y * width;
+                byte* yRow1 = (byte*)yAddr + (y + 1) * width;
+                byte* uvRow = (byte*)uvAddr + pair * width;
 
                 for (int x = 0; x < width; x += 2)
                 {
@@ -911,7 +1020,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
                     uvRow[x] = (byte)Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
                     uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
                 }
-            }
+            });
         }
     }
 
@@ -951,7 +1060,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
     }
 }
 
-internal sealed unsafe class MfVideoEncoder : IDisposable
+internal sealed unsafe class MfVideoEncoder : IFrameEncoder
 {
     private IntPtr _mft;
     private IntPtr _codecApi;

@@ -23,6 +23,12 @@ internal static class Program
     [DllImport("kernel32.dll")]
     private static extern bool AllocConsole();
 
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
     private static HostServer? _server;
     private static UsbmuxdBridge? _usbBridge;
     private static int _shutdownDone;
@@ -67,6 +73,10 @@ internal static class Program
         }
 
         AppDomain.CurrentDomain.ProcessExit += (_, _) => ShutdownAll();
+
+        // Keep Sleep() near 1 ms so a 60 FPS stream is not quantized to ~45 FPS.
+        timeBeginPeriod(1);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => timeEndPeriod(1);
 
         NativeInput.Init();
         var config = new HostConfig();
