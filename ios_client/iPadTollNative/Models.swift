@@ -256,7 +256,7 @@ enum PressureMode: String, CaseIterable, Identifiable {
 }
 
 enum FingerGestureMode: String, CaseIterable, Identifiable {
-    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)"
+    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Zoom, 2 ujj Pan)"
     case localLoupe = "Helyi képernyő nagyítás"
 
     var id: String { rawValue }
@@ -296,6 +296,109 @@ enum AppProfile: String, CaseIterable, Identifiable, Codable {
     case cad = "CAD"
 
     var id: String { rawValue }
+}
+
+struct CustomAppProfile: Identifiable, Codable, Equatable, Hashable {
+    var id: String
+    var name: String
+}
+
+final class ProfileStore: ObservableObject {
+    static let customPrefix = "custom:"
+    private static let storageKey = "customAppProfiles_v1"
+    private static let maxNameLength = 24
+
+    @Published private(set) var profiles: [CustomAppProfile] = []
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([CustomAppProfile].self, from: data) {
+            profiles = decoded
+        }
+    }
+
+    func contains(_ id: String) -> Bool {
+        profiles.contains { $0.id == id }
+    }
+
+    func isKnown(_ id: String) -> Bool {
+        AppProfile(rawValue: id) != nil || contains(id)
+    }
+
+    func displayName(for id: String) -> String {
+        if let builtIn = AppProfile(rawValue: id) { return builtIn.rawValue }
+        return profiles.first { $0.id == id }?.name ?? AppProfile.blender.rawValue
+    }
+
+    func create(name: String) -> Result<CustomAppProfile, ProfileNameError> {
+        switch validatedName(name, except: nil) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let trimmed):
+            let profile = CustomAppProfile(id: Self.customPrefix + UUID().uuidString, name: trimmed)
+            profiles.append(profile)
+            persist()
+            return .success(profile)
+        }
+    }
+
+    func rename(id: String, name: String) -> Result<Void, ProfileNameError> {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else {
+            return .failure(.missing)
+        }
+        switch validatedName(name, except: id) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let trimmed):
+            profiles[index].name = trimmed
+            persist()
+            return .success(())
+        }
+    }
+
+    func delete(id: String) {
+        profiles.removeAll { $0.id == id }
+        persist()
+    }
+
+    private func validatedName(_ name: String, except id: String?) -> Result<String, ProfileNameError> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .failure(.empty) }
+        if trimmed.count > Self.maxNameLength { return .failure(.tooLong) }
+        if nameTaken(trimmed, except: id) { return .failure(.taken) }
+        return .success(trimmed)
+    }
+
+    private func nameTaken(_ name: String, except id: String?) -> Bool {
+        if AppProfile.allCases.contains(where: { $0.rawValue.caseInsensitiveCompare(name) == .orderedSame }) {
+            return true
+        }
+        return profiles.contains {
+            $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+enum ProfileNameError: Error {
+    case empty
+    case tooLong
+    case taken
+    case missing
+
+    var message: String {
+        switch self {
+        case .empty: return "Adj meg egy profilnevet."
+        case .tooLong: return "A profilnév legfeljebb 24 karakter lehet."
+        case .taken: return "Ez a profilnév már foglalt."
+        case .missing: return "A profil már nem található."
+        }
+    }
 }
 
 enum BlenderWorkspaceMode: String, CaseIterable, Identifiable, Codable {
@@ -359,30 +462,41 @@ final class ExpressKeyStore: ObservableObject {
         }
     }
 
-    static func scopeKey(profile: AppProfile, blenderMode: BlenderWorkspaceMode) -> String {
-        if profile == .blender {
-            return "\(profile.rawValue):\(blenderMode.rawValue)"
+    static func scopeKey(profileId: String, blenderMode: BlenderWorkspaceMode) -> String {
+        if profileId == AppProfile.blender.rawValue {
+            return "\(profileId):\(blenderMode.rawValue)"
         }
-        return profile.rawValue
+        return profileId
     }
 
-    func keys(for profile: AppProfile, blenderMode: BlenderWorkspaceMode) -> [CustomExpressKey] {
-        let scope = Self.scopeKey(profile: profile, blenderMode: blenderMode)
+    func keys(forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) -> [CustomExpressKey] {
+        let scope = Self.scopeKey(profileId: profileId, blenderMode: blenderMode)
         if let custom = overrides[scope] {
             return custom
         }
-        return Self.defaultKeys(for: profile, blenderMode: blenderMode)
+        if let builtIn = AppProfile(rawValue: profileId) {
+            return Self.defaultKeys(for: builtIn, blenderMode: blenderMode)
+        }
+        return []
     }
 
-    func setKeys(_ keys: [CustomExpressKey], for profile: AppProfile, blenderMode: BlenderWorkspaceMode) {
-        let scope = Self.scopeKey(profile: profile, blenderMode: blenderMode)
+    func setKeys(_ keys: [CustomExpressKey], forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) {
+        let scope = Self.scopeKey(profileId: profileId, blenderMode: blenderMode)
         overrides[scope] = keys
         persist()
     }
 
-    func resetToDefaults(for profile: AppProfile, blenderMode: BlenderWorkspaceMode) {
-        let scope = Self.scopeKey(profile: profile, blenderMode: blenderMode)
+    func resetToDefaults(forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) {
+        let scope = Self.scopeKey(profileId: profileId, blenderMode: blenderMode)
         overrides.removeValue(forKey: scope)
+        persist()
+    }
+
+    func removeKeys(forProfileId profileId: String) {
+        let prefix = profileId
+        overrides = overrides.filter { key, _ in
+            key != prefix && !key.hasPrefix(prefix + ":")
+        }
         persist()
     }
 

@@ -4,7 +4,7 @@ import UIKit
 /// - True Apple Pencil Hover with tilt & barrel-roll reactive nib indicator
 /// - 240Hz batched 24-byte binary pen frames (`0x10`) with 3-point pressure curve
 /// - 300ms palm rejection after lifting Apple Pencil + 1-tap Finger Lock
-/// - 2-finger logarithmic pinch zoom, 3-finger pan, 2/3-finger tap Undo/Redo
+/// - 2-finger logarithmic pinch zoom, 2-finger pan, 2/3-finger tap Undo/Redo
 /// - Apple Pencil double-tap & Pencil Pro squeeze (including Radial Pie Menu)
 /// - TLS 1.3 fingerprint pinning, token auth, and USB-C transport support
 final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
@@ -25,7 +25,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     var monitorIndex: Int = 0
     var videoAspectRatio: CGFloat = 16.0 / 9.0
-    var videoFillsScreen: Bool = true
+    var videoFillsScreen: Bool = false
     var toolMode: PenToolMode = .pen {
         didSet { updateCursorStyle() }
     }
@@ -52,7 +52,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     private weak var oneFingerPanRef: UIPanGestureRecognizer?
     private weak var pinchRef: UIPinchGestureRecognizer?
-    private weak var threeFingerPanRef: UIPanGestureRecognizer?
+    private weak var twoFingerPanRef: UIPanGestureRecognizer?
     private weak var twoFingerTapRef: UITapGestureRecognizer?
     private weak var threeFingerTapRef: UITapGestureRecognizer?
 
@@ -157,14 +157,14 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         addGestureRecognizer(oneFingerPan)
         oneFingerPanRef = oneFingerPan
 
-        // 4. 3-Finger Pan = Blender Pan (Shift+MMB) or local pan
-        let threeFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleThreeFingerPan(_:)))
-        threeFingerPan.minimumNumberOfTouches = 3
-        threeFingerPan.maximumNumberOfTouches = 3
-        threeFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        threeFingerPan.delegate = self
-        addGestureRecognizer(threeFingerPan)
-        threeFingerPanRef = threeFingerPan
+        // 4. 2-Finger Pan = Blender Pan (Shift+MMB) or local pan
+        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerPan.delegate = self
+        addGestureRecognizer(twoFingerPan)
+        twoFingerPanRef = twoFingerPan
 
         // 5. 2-Finger Tap = Undo (Ctrl+Z)
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
@@ -182,7 +182,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         addGestureRecognizer(threeFingerTap)
         threeFingerTapRef = threeFingerTap
 
-        // Prevent 3-finger Redo tap from firing 2-finger Undo tap first
+        // A 2-finger drag is pan, not Undo. Redo stays on a 3-finger tap.
+        twoFingerTap.require(toFail: twoFingerPan)
         twoFingerTap.require(toFail: threeFingerTap)
 
         // 7. Apple Pencil Double-Tap & Squeeze
@@ -201,7 +202,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         let isFingerGesture = (gestureRecognizer === pinchRef)
             || (gestureRecognizer === oneFingerPanRef)
-            || (gestureRecognizer === threeFingerPanRef)
+            || (gestureRecognizer === twoFingerPanRef)
             || (gestureRecognizer === twoFingerTapRef)
             || (gestureRecognizer === threeFingerTapRef)
 
@@ -268,6 +269,9 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
 
         if fingerGestureMode == .blenderViewport {
+            if twoFingerPanLooksDominant {
+                return
+            }
             if recognizer.state == .began {
                 lastPinchScale = max(0.01, recognizer.scale)
             } else if recognizer.state == .changed {
@@ -330,7 +334,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
         guard !fingerLocked, !allowFingerDraw, fingerGestureMode == .blenderViewport else { return }
         if (pinchRef?.state == .began || pinchRef?.state == .changed) ||
-           (threeFingerPanRef?.state == .began || threeFingerPanRef?.state == .changed) ||
+           (twoFingerPanRef?.state == .began || twoFingerPanRef?.state == .changed) ||
            (CACurrentMediaTime() - lastMultiTouchTime < 0.22) {
             if isOneFingerOrbitActive {
                 sendMouse(action: "up", button: "middle", point: loc)
@@ -357,13 +361,40 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
-    @objc private func handleThreeFingerPan(_ recognizer: UIPanGestureRecognizer) {
+    private var pinchLooksLikeZoom: Bool {
+        guard let pinch = pinchRef else { return false }
+        let active = pinch.state == .began || pinch.state == .changed
+        return active && abs(pinch.scale - 1) > 0.06
+    }
+
+    private var twoFingerPanLooksDominant: Bool {
+        guard let pan = twoFingerPanRef else { return false }
+        let active = pan.state == .began || pan.state == .changed
+        guard active else { return false }
+        let t = pan.translation(in: self)
+        let travel = hypot(t.x, t.y)
+        let scaleDelta = abs((pinchRef?.scale ?? 1) - 1)
+        return travel > 18 && scaleDelta < 0.05
+    }
+
+    @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
         guard !fingerLocked else { return }
         lastMultiTouchTime = CACurrentMediaTime()
         let loc = recognizer.location(in: self)
         if isOneFingerOrbitActive {
             sendMouse(action: "up", button: "middle", point: loc)
             isOneFingerOrbitActive = false
+        }
+
+        if fingerGestureMode == .blenderViewport, pinchLooksLikeZoom {
+            if isBlenderPanShiftHeld {
+                sendMouse(action: "up", button: "middle", point: loc)
+                isBlenderPanShiftHeld = false
+                if !expressHeldKeys.contains(0x10) {
+                    sendRawKeyUp(0x10)
+                }
+            }
+            return
         }
 
         if fingerGestureMode == .blenderViewport {

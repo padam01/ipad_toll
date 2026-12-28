@@ -268,6 +268,7 @@ final class BonjourPCBrowser: ObservableObject {
 final class UsbListenerManager: ObservableObject {
     @Published var isListening: Bool = false
     @Published var isUsbConnected: Bool = false
+    @Published var listenError: String? = nil
 
     var onUsbStateChanged: ((Bool) -> Void)?
     var onBinaryFrame: ((Data) -> Void)?
@@ -296,8 +297,16 @@ final class UsbListenerManager: ObservableObject {
             let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
 
-            guard let port = NWEndpoint.Port(rawValue: 8081),
-                  let newListener = try? NWListener(using: params, on: port) else {
+            guard let port = NWEndpoint.Port(rawValue: 8081) else { return }
+
+            let newListener: NWListener
+            do {
+                newListener = try NWListener(using: params, on: port)
+            } catch {
+                DispatchQueue.main.async {
+                    self.isListening = false
+                    self.listenError = "Az USB-C figyelő nem indult el: \(error.localizedDescription)"
+                }
                 return
             }
 
@@ -305,8 +314,16 @@ final class UsbListenerManager: ObservableObject {
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    DispatchQueue.main.async { self.isListening = true }
-                case .failed, .cancelled:
+                    DispatchQueue.main.async {
+                        self.isListening = true
+                        self.listenError = nil
+                    }
+                case .failed(let error):
+                    DispatchQueue.main.async {
+                        self.isListening = false
+                        self.listenError = "Az USB-C port nem elérhető: \(error.localizedDescription)"
+                    }
+                case .cancelled:
                     DispatchQueue.main.async { self.isListening = false }
                 default:
                     break

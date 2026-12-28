@@ -40,16 +40,7 @@ struct FloatingNumpadView: View {
             }
             .padding(.horizontal, 4)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture()
-                    .updating($dragDelta) { value, state, _ in
-                        state = value.translation
-                    }
-                    .onEnded { value in
-                        positionOffset.width += value.translation.width
-                        positionOffset.height += value.translation.height
-                    }
-            )
+            .gesture(padDragGesture)
 
             Picker("Billentyűzet", selection: $padMode) {
                 ForEach(PadMode.allCases, id: \.self) { mode in
@@ -90,6 +81,18 @@ struct FloatingNumpadView: View {
             x: positionOffset.width + dragDelta.width,
             y: positionOffset.height + dragDelta.height
         )
+    }
+
+    /// Global space stays put while the pad moves, so the drag does not chase its own offset.
+    private var padDragGesture: some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($dragDelta) { value, state, _ in
+                state = value.translation
+            }
+            .onEnded { value in
+                positionOffset.width += value.translation.width
+                positionOffset.height += value.translation.height
+            }
     }
 
     private var numpadBody: some View {
@@ -500,10 +503,53 @@ struct RegionCropOverlayView: View {
 
 // MARK: - Interactive 3-Point Pressure Curve Editor + Live Pencil Test Pad
 
+/// Locks every ancestor scroll view so a pencil stroke or curve drag is not stolen by the settings Form.
+private enum AncestorScrollLock {
+    static func setEnabled(_ enabled: Bool, from view: UIView) {
+        var current: UIView? = view.superview
+        while let node = current {
+            if let scroll = node as? UIScrollView {
+                scroll.isScrollEnabled = enabled
+                scroll.panGestureRecognizer.isEnabled = enabled
+            }
+            current = node.superview
+        }
+    }
+}
+
+private struct ParentScrollLock: UIViewRepresentable {
+    var locked: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard context.coordinator.locked != locked else { return }
+        context.coordinator.locked = locked
+        AncestorScrollLock.setEnabled(!locked, from: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        AncestorScrollLock.setEnabled(true, from: uiView)
+    }
+
+    final class Coordinator {
+        var locked = false
+    }
+}
+
 struct PressureCurveEditorView: View {
     @Binding var curve: PressureCurveConfig
     @State private var liveRawPressure: CGFloat = 0
     @State private var liveMappedPressure: CGFloat = 0
+    @State private var curveDragActive = false
+    @State private var pressurePadActive = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -589,14 +635,18 @@ struct PressureCurveEditorView: View {
                     onSample: { raw, mapped in
                         liveRawPressure = raw
                         liveMappedPressure = mapped
+                    },
+                    onStrokeActive: { active in
+                        pressurePadActive = active
                     }
                 )
-                .frame(height: 96)
+                .frame(height: 128)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.4), lineWidth: 1))
             }
         }
         .padding(.vertical, 4)
+        .background(ParentScrollLock(locked: curveDragActive || pressurePadActive))
     }
 
     private func controlHandle(
@@ -612,12 +662,16 @@ struct PressureCurveEditorView: View {
             .frame(width: 22, height: 22)
             .overlay(Circle().stroke(Color.white, lineWidth: 2))
             .position(x: x * w, y: (1.0 - y) * h)
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("curveSpace"))
                     .onChanged { val in
+                        curveDragActive = true
                         let nx = max(xRange.lowerBound, min(xRange.upperBound, Double(val.location.x / w)))
                         let ny = max(0.0, min(1.0, 1.0 - Double(val.location.y / h)))
                         onMove(nx, ny)
+                    }
+                    .onEnded { _ in
+                        curveDragActive = false
                     }
             )
     }
@@ -626,17 +680,20 @@ struct PressureCurveEditorView: View {
 private struct PressureTestPadRepresentable: UIViewRepresentable {
     let curve: PressureCurveConfig
     let onSample: (CGFloat, CGFloat) -> Void
+    let onStrokeActive: (Bool) -> Void
 
     func makeUIView(context: Context) -> PressureTestPadUIView {
         let v = PressureTestPadUIView()
         v.curve = curve
         v.onSample = onSample
+        v.onStrokeActive = onStrokeActive
         return v
     }
 
     func updateUIView(_ uiView: PressureTestPadUIView, context: Context) {
         uiView.curve = curve
         uiView.onSample = onSample
+        uiView.onStrokeActive = onStrokeActive
     }
 }
 
@@ -650,6 +707,8 @@ private final class PressureTestPadUIView: UIView {
         let width: CGFloat
     }
 
+    var onStrokeActive: ((Bool) -> Void)?
+
     private var segments: [Segment] = []
     private var lastPoint: CGPoint?
 
@@ -657,15 +716,26 @@ private final class PressureTestPadUIView: UIView {
         super.init(frame: frame)
         backgroundColor = UIColor.black.withAlphaComponent(0.35)
         isMultipleTouchEnabled = false
+        isExclusiveTouch = true
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        isExclusiveTouch = true
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            endStrokeLock()
+        }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
+        AncestorScrollLock.setEnabled(false, from: self)
+        onStrokeActive?(true)
         segments.removeAll()
         lastPoint = touch.preciseLocation(in: self)
         report(touch)
@@ -691,10 +761,17 @@ private final class PressureTestPadUIView: UIView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         lastPoint = nil
+        endStrokeLock()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         lastPoint = nil
+        endStrokeLock()
+    }
+
+    private func endStrokeLock() {
+        AncestorScrollLock.setEnabled(true, from: self)
+        onStrokeActive?(false)
     }
 
     @discardableResult
@@ -723,7 +800,8 @@ private final class PressureTestPadUIView: UIView {
 // MARK: - ExpressKey Editor Sheet
 
 struct ExpressKeyEditorSheet: View {
-    let profile: AppProfile
+    let profileId: String
+    let profileTitle: String
     let blenderMode: BlenderWorkspaceMode
     @ObservedObject var store: ExpressKeyStore
     let onClose: () -> Void
@@ -742,7 +820,7 @@ struct ExpressKeyEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Aktív profil: \(ExpressKeyStore.scopeKey(profile: profile, blenderMode: blenderMode))") {
+                Section("Aktív profil: \(profileTitle)") {
                     ForEach($items) { $item in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -807,9 +885,9 @@ struct ExpressKeyEditorSheet: View {
                 }
 
                 Section {
-                    Button("Alapértelmezett gombok visszaállítása", role: .destructive) {
-                        store.resetToDefaults(for: profile, blenderMode: blenderMode)
-                        items = store.keys(for: profile, blenderMode: blenderMode)
+                    Button(AppProfile(rawValue: profileId) == nil ? "Egyedi profil gombjainak törlése" : "Alapértelmezett gombok visszaállítása", role: .destructive) {
+                        store.resetToDefaults(forProfileId: profileId, blenderMode: blenderMode)
+                        items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
                     }
                 }
             }
@@ -823,7 +901,7 @@ struct ExpressKeyEditorSheet: View {
                 }
             }
             .onAppear {
-                items = store.keys(for: profile, blenderMode: blenderMode)
+                items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
             }
         }
     }
@@ -873,6 +951,6 @@ struct ExpressKeyEditorSheet: View {
     }
 
     private func save() {
-        store.setKeys(items, for: profile, blenderMode: blenderMode)
+        store.setKeys(items, forProfileId: profileId, blenderMode: blenderMode)
     }
 }
