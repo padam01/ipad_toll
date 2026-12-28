@@ -20,7 +20,7 @@ public readonly record struct CropRect(double X, double Y, double W, double H)
     }
 }
 
-public sealed record MonitorInfo(int Index, int AdapterIndex, int OutputIndex, int Left, int Top, int Right, int Bottom, string DeviceName)
+public sealed record MonitorInfo(int Index, int AdapterIndex, int OutputIndex, int Left, int Top, int Right, int Bottom, string DeviceName, long AdapterLuid = 0)
 {
     public int Width => Math.Max(1, Right - Left);
     public int Height => Math.Max(1, Bottom - Top);
@@ -471,16 +471,13 @@ public static class NativeInput
         nx = Math.Clamp(nx, 0.0, 1.0);
         ny = Math.Clamp(ny, 0.0, 1.0);
 
-        // Apply active Region Crop mapping
-        double mappedX = _activeCrop.X + nx * _activeCrop.W;
-        double mappedY = _activeCrop.Y + ny * _activeCrop.H;
-        mappedX = Math.Clamp(mappedX, 0.0, 1.0);
-        mappedY = Math.Clamp(mappedY, 0.0, 1.0);
+        // Use the exact same rounded even-pixel crop rectangle as VideoPipeline so pen/mouse stay pixel-aligned.
+        (int cropX, int cropY, int cropW, int cropH) = VideoPipeline.ComputeEvenCropPixels(mon, _activeCrop);
 
         return new Win32Point
         {
-            X = mon.Left + (int)Math.Round(mappedX * Math.Max(0, mon.Width - 1)),
-            Y = mon.Top + (int)Math.Round(mappedY * Math.Max(0, mon.Height - 1))
+            X = mon.Left + cropX + (int)Math.Round(nx * Math.Max(0, cropW - 1)),
+            Y = mon.Top + cropY + (int)Math.Round(ny * Math.Max(0, cropH - 1))
         };
     }
 
@@ -562,6 +559,19 @@ public static class NativeInput
             }
 
             Win32Point pt = MapToMonitorLocked(nx, ny, monitorIndex);
+
+            // If a new "down" arrives while the previous stroke was still logically down
+            // (e.g. dropped "up"), lift the previous stroke first so lines do not fuse.
+            if (state == "down" && _wasDown)
+            {
+                InjectPenPacketLocked(
+                    pt,
+                    POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+                    0, 0, twist, tiltX, tiltY);
+                _wasDown = false;
+                _inRange = true;
+            }
+
             uint flags = POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE;
             uint pVal = 0;
 
@@ -585,17 +595,10 @@ public static class NativeInput
             }
             else if (state == "down")
             {
-                if (_wasDown)
-                {
-                    flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE;
-                }
-                else
-                {
-                    if (!_inRange) flags |= POINTER_FLAG_NEW;
-                    flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN;
-                    nextWasDown = true;
-                    nextInRange = true;
-                }
+                if (!_inRange) flags |= POINTER_FLAG_NEW;
+                flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN;
+                nextWasDown = true;
+                nextInRange = true;
                 pVal = (uint)Math.Clamp((int)Math.Round(pressure * 1024.0), 1, 1024);
             }
             else if (state == "move")
@@ -639,22 +642,7 @@ public static class NativeInput
             if (barrel) pFlags |= PEN_FLAG_BARREL;
             if (eraser) pFlags |= PEN_FLAG_INVERTED | PEN_FLAG_ERASER;
 
-            var info = new POINTER_TYPE_INFO[1];
-            info[0].type = PT_PEN;
-            info[0].u.penInfo.pointerInfo.pointerType = PT_PEN;
-            info[0].u.penInfo.pointerInfo.pointerId = 0;
-            info[0].u.penInfo.pointerInfo.frameId = _frameId++;
-            info[0].u.penInfo.pointerInfo.pointerFlags = flags;
-            info[0].u.penInfo.pointerInfo.ptPixelLocation = pt;
-            info[0].u.penInfo.pointerInfo.ptPixelLocationRaw = pt;
-            info[0].u.penInfo.penFlags = pFlags;
-            info[0].u.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
-            info[0].u.penInfo.pressure = pVal;
-            info[0].u.penInfo.rotation = (uint)((twist % 360 + 360) % 360);
-            info[0].u.penInfo.tiltX = Math.Clamp(tiltX, -90, 90);
-            info[0].u.penInfo.tiltY = Math.Clamp(tiltY, -90, 90);
-
-            if (InjectSyntheticPointerInput(_device, info, 1))
+            if (InjectPenPacketLocked(pt, flags, pFlags, pVal, twist, tiltX, tiltY))
             {
                 _wasDown = nextWasDown;
                 _inRange = nextInRange;
@@ -663,8 +651,40 @@ public static class NativeInput
             {
                 int err = Marshal.GetLastWin32Error();
                 if (err == 5) NotifyUipiIfNeeded("InjectSyntheticPointerInput");
+                // Always allow up/leave to reset state even if blocked by an elevated window.
+                if (state is "up" or "leave")
+                {
+                    _wasDown = nextWasDown;
+                    _inRange = nextInRange;
+                }
             }
         }
+    }
+
+    private static bool InjectPenPacketLocked(
+        Win32Point pt,
+        uint pointerFlags,
+        uint penFlags,
+        uint pressure,
+        int twist,
+        int tiltX,
+        int tiltY)
+    {
+        var info = new POINTER_TYPE_INFO[1];
+        info[0].type = PT_PEN;
+        info[0].u.penInfo.pointerInfo.pointerType = PT_PEN;
+        info[0].u.penInfo.pointerInfo.pointerId = 0;
+        info[0].u.penInfo.pointerInfo.frameId = _frameId++;
+        info[0].u.penInfo.pointerInfo.pointerFlags = pointerFlags;
+        info[0].u.penInfo.pointerInfo.ptPixelLocation = pt;
+        info[0].u.penInfo.pointerInfo.ptPixelLocationRaw = pt;
+        info[0].u.penInfo.penFlags = penFlags;
+        info[0].u.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        info[0].u.penInfo.pressure = pressure;
+        info[0].u.penInfo.rotation = (uint)((twist % 360 + 360) % 360);
+        info[0].u.penInfo.tiltX = Math.Clamp(tiltX, -90, 90);
+        info[0].u.penInfo.tiltY = Math.Clamp(tiltY, -90, 90);
+        return InjectSyntheticPointerInput(_device, info, 1);
     }
 
     public static void ReleasePen()

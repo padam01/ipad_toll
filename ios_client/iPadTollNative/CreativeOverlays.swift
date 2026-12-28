@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Floating Blender Numpad & Unicode Keyboard
+// MARK: - Floating Blender Numpad & QWERTY Keyboard
 
 struct FloatingNumpadView: View {
     let onKeyCombo: ([Int]) -> Void
@@ -14,12 +14,14 @@ struct FloatingNumpadView: View {
     }
 
     @State private var padMode: PadMode = .numpad
+    @State private var showTextInput = false
     @State private var textBuffer: String = ""
     @State private var positionOffset: CGSize = .zero
     @GestureState private var dragDelta: CGSize = .zero
     @State private var shiftOn = false
     @State private var ctrlOn = false
     @State private var altOn = false
+    @State private var winOn = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -27,9 +29,21 @@ struct FloatingNumpadView: View {
                 Image(systemName: "line.3.horizontal")
                     .font(.caption.weight(.bold))
                     .foregroundColor(.secondary)
-                Text(padMode == .numpad ? "Numpad & Billentyűzet" : "QWERTY billentyűzet")
+                Text(padMode == .numpad ? "Numpad" : "QWERTY billentyűzet")
                     .font(.caption.weight(.bold))
                 Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showTextInput.toggle()
+                    }
+                } label: {
+                    Label("Szövegbevitel", systemImage: showTextInput ? "keyboard.chevron.compact.down" : "text.cursor")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(showTextInput ? .cyan : .secondary)
+
                 Button {
                     onClose()
                 } label: {
@@ -49,18 +63,20 @@ struct FloatingNumpadView: View {
             }
             .pickerStyle(.segmented)
 
-            HStack(spacing: 6) {
-                TextField("Szöveg küldése PC-re...", text: $textBuffer)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                    .onSubmit { flushText() }
+            if showTextInput {
+                HStack(spacing: 6) {
+                    TextField("Szöveg küldése PC-re...", text: $textBuffer)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit { flushText() }
 
-                Button("Küld") {
-                    flushText()
+                    Button("Küld") {
+                        flushText()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(textBuffer.isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(textBuffer.isEmpty)
             }
 
             if padMode == .numpad {
@@ -70,7 +86,7 @@ struct FloatingNumpadView: View {
             }
         }
         .padding(12)
-        .frame(width: padMode == .qwerty ? 520 : 276)
+        .frame(width: padMode == .qwerty ? 540 : 276)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
@@ -108,8 +124,8 @@ struct FloatingNumpadView: View {
             HStack(spacing: 5) {
                 numKey("Tab", vks: [0x09], tint: .purple)
                 numKey("Esc", vks: [0x1B], tint: .red)
-                numKey("N5", vks: [0x65], tint: .cyan)
-                numKey("N0", vks: [0x60], tint: .cyan)
+                numKey("F", vks: [0x46], tint: .cyan)
+                numKey("Space", vks: [0x20], tint: .cyan)
             }
             HStack(spacing: 5) {
                 numKey("7\nTop", vks: [0x67])
@@ -146,6 +162,7 @@ struct FloatingNumpadView: View {
                 modifierKey("Shift", active: shiftOn) { shiftOn.toggle() }
                 modifierKey("Ctrl", active: ctrlOn) { ctrlOn.toggle() }
                 modifierKey("Alt", active: altOn) { altOn.toggle() }
+                modifierKey("Win", active: winOn) { winOn.toggle() }
                 qwertyCharKey("Space", literal: " ", wide: true)
                 numKey("⌫", vks: combo(for: 0x08), tint: .orange)
                 numKey("Enter", vks: combo(for: 0x0D), tint: .green)
@@ -196,29 +213,27 @@ struct FloatingNumpadView: View {
     }
 
     private func emitQwerty(_ literal: String) {
-        let vk = MacroKeyCatalog.vk(forCharacter: literal) ?? 0
-        if ctrlOn || altOn {
+        let vk = MacroKeyCatalog.vk(forCharacter: literal) ?? (literal == " " ? 0x20 : 0)
+        let isLetter = literal.count == 1 && (literal.first?.isLetter == true)
+        if ctrlOn || altOn || winOn || literal == " " || (shiftOn && !isLetter) {
             if vk != 0 {
                 onKeyCombo(combo(for: vk))
             }
         } else if shiftOn {
             onSendUnicodeText(literal.uppercased())
-        } else if literal == " " {
-            onKeyCombo([0x20])
         } else {
-            onSendUnicodeText(literal.lowercased() == literal.uppercased() ? literal : literal.lowercased())
+            onSendUnicodeText(literal.lowercased())
         }
-        if !ctrlOn && !altOn {
-            // Shift stays latched until tapped again, matching a floating tablet keyboard.
-        } else {
+        if ctrlOn || altOn || winOn {
             ctrlOn = false
             altOn = false
+            winOn = false
             shiftOn = false
         }
     }
 
     private func combo(for vk: Int) -> [Int] {
-        MacroKeyCatalog.combo(ctrl: ctrlOn, shift: shiftOn, alt: altOn, win: false, keyVk: vk)
+        MacroKeyCatalog.combo(ctrl: ctrlOn, shift: shiftOn, alt: altOn, win: winOn, keyVk: vk)
     }
 
     private func flushText() {
@@ -250,64 +265,17 @@ struct FloatingNumpadView: View {
     }
 }
 
-// MARK: - 8-Slice Radial Pie Menu
-
-enum PieMenuItem: Int, CaseIterable, Identifiable {
-    case undo = 0
-    case redo = 1
-    case brushSize = 2
-    case brushStrength = 3
-    case grab = 4
-    case smooth = 5
-    case numpad = 6
-    case zen = 7
-
-    var id: Int { rawValue }
-
-    var title: String {
-        switch self {
-        case .undo: return "Undo"
-        case .redo: return "Redo"
-        case .brushSize: return "Méret"
-        case .brushStrength: return "Erő"
-        case .grab: return "Grab"
-        case .smooth: return "Smooth"
-        case .numpad: return "Numpad"
-        case .zen: return "Zen"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .undo: return "arrow.uturn.backward"
-        case .redo: return "arrow.uturn.forward"
-        case .brushSize: return "circle.dashed"
-        case .brushStrength: return "dial.medium"
-        case .grab: return "hand.draw"
-        case .smooth: return "wand.and.stars"
-        case .numpad: return "number.square"
-        case .zen: return "eye.slash"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .undo, .redo: return .cyan
-        case .brushSize, .brushStrength: return .orange
-        case .grab, .smooth: return .green
-        case .numpad: return .purple
-        case .zen: return .pink
-        }
-    }
-}
+// MARK: - Dynamic 8-Slice Radial Pie Menu
 
 struct RadialPieMenuView: View {
+    let slices: [CustomPieSlice]
+    let activeBuiltIns: Set<PieBuiltInAction>
     let center: CGPoint
     let containerSize: CGSize
-    let onSelect: (PieMenuItem) -> Void
+    let onSelect: (CustomPieSlice) -> Void
     let onDismiss: () -> Void
 
-    private let outerRadius: CGFloat = 128
+    private let outerRadius: CGFloat = 132
     private let innerRadius: CGFloat = 38
 
     private var clampedCenter: CGPoint {
@@ -330,29 +298,36 @@ struct RadialPieMenuView: View {
                     .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1.5))
                     .shadow(color: .black.opacity(0.55), radius: 18)
 
-                ForEach(PieMenuItem.allCases) { item in
-                    let angle = (Double(item.rawValue) / 8.0) * 2.0 * .pi - (.pi / 2.0)
-                    let r = (outerRadius + innerRadius) * 0.52
+                ForEach(Array(slices.prefix(8).enumerated()), id: \.element.id) { idx, slice in
+                    let angle = (Double(idx) / Double(max(1, min(8, slices.count)))) * 2.0 * .pi - (.pi / 2.0)
+                    let r = (outerRadius + innerRadius) * 0.53
                     let dx = cos(angle) * r
                     let dy = sin(angle) * r
+                    let isActive = isSliceActive(slice)
 
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        onSelect(item)
+                        onSelect(slice)
                     } label: {
                         VStack(spacing: 3) {
-                            Image(systemName: item.icon)
+                            Image(systemName: slice.icon)
                                 .font(.system(size: 15, weight: .bold))
-                            Text(item.title)
+                            Text(slice.title)
                                 .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
                         .foregroundColor(.white)
-                        .frame(width: 62, height: 48)
-                        .background(item.tint.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+                        .frame(width: 66, height: 48)
+                        .background(
+                            slice.color.opacity(isActive ? 0.52 : 0.28),
+                            in: RoundedRectangle(cornerRadius: 12)
+                        )
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
-                                .stroke(item.tint.opacity(0.7), lineWidth: 1.1)
+                                .stroke(isActive ? Color.white : slice.color.opacity(0.75), lineWidth: isActive ? 1.8 : 1.1)
                         )
+                        .shadow(color: isActive ? slice.color.opacity(0.55) : .clear, radius: 6)
                     }
                     .buttonStyle(.plain)
                     .offset(x: dx, y: dy)
@@ -373,64 +348,87 @@ struct RadialPieMenuView: View {
             .position(clampedCenter)
         }
     }
+
+    private func isSliceActive(_ slice: CustomPieSlice) -> Bool {
+        if case .builtIn(let action) = slice.action {
+            return activeBuiltIns.contains(action)
+        }
+        return false
+    }
 }
 
 // MARK: - Interactive Region Crop ("Csak vászon") Overlay
 
 struct RegionCropOverlayView: View {
     let initialCrop: CropRect
+    let videoAspect: CGFloat
+    let videoFillsScreen: Bool
+    let zoomScale: CGFloat
+    let panOffset: CGSize
     let onApply: (CropRect) -> Void
     let onResetFull: () -> Void
     let onCancel: () -> Void
 
-    @State private var crop: CropRect
+    @State private var subCrop: CropRect
     @State private var moveOrigin: CropRect? = nil
 
     init(
         initialCrop: CropRect,
+        videoAspect: CGFloat,
+        videoFillsScreen: Bool,
+        zoomScale: CGFloat,
+        panOffset: CGSize,
         onApply: @escaping (CropRect) -> Void,
         onResetFull: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.initialCrop = initialCrop
+        self.videoAspect = videoAspect
+        self.videoFillsScreen = videoFillsScreen
+        self.zoomScale = zoomScale
+        self.panOffset = panOffset
         self.onApply = onApply
         self.onResetFull = onResetFull
         self.onCancel = onCancel
-        _crop = State(initialValue: initialCrop.isFull ? CropRect(x: 0.15, y: 0.10, w: 0.70, h: 0.80) : initialCrop)
+        _subCrop = State(
+            initialValue: initialCrop.isFull
+                ? CropRect(x: 0.15, y: 0.10, w: 0.70, h: 0.80)
+                : CropRect(x: 0.04, y: 0.04, w: 0.92, h: 0.92)
+        )
     }
 
     var body: some View {
         GeometryReader { geo in
-            let w = max(1, geo.size.width)
-            let h = max(1, geo.size.height)
-            let rect = CGRect(
-                x: crop.x * w,
-                y: crop.y * h,
-                width: crop.w * w,
-                height: crop.h * h
+            let vRect = displayedVideoRect(in: geo.size)
+            let selRect = CGRect(
+                x: vRect.minX + subCrop.x * vRect.width,
+                y: vRect.minY + subCrop.y * vRect.height,
+                width: subCrop.w * vRect.width,
+                height: subCrop.h * vRect.height
             )
+            let composedCrop = initialCrop.composed(withSubCrop: subCrop)
 
             ZStack {
                 Color.black.opacity(0.45)
                     .ignoresSafeArea()
 
-                // Selection box
+                // Selection box mapped onto actual displayed video rect
                 Rectangle()
                     .fill(Color.cyan.opacity(0.14))
-                    .frame(width: rect.width, height: rect.height)
+                    .frame(width: selRect.width, height: selRect.height)
                     .overlay(Rectangle().stroke(Color.cyan, lineWidth: 2.5))
-                    .position(x: rect.midX, y: rect.midY)
+                    .position(x: selRect.midX, y: selRect.midY)
                     .gesture(
                         DragGesture()
                             .onChanged { val in
-                                if moveOrigin == nil { moveOrigin = crop }
-                                let origin = moveOrigin ?? crop
-                                let dx = val.translation.width / w
-                                let dy = val.translation.height / h
+                                if moveOrigin == nil { moveOrigin = subCrop }
+                                let origin = moveOrigin ?? subCrop
+                                let dx = val.translation.width / max(1, vRect.width)
+                                let dy = val.translation.height / max(1, vRect.height)
                                 var next = origin
                                 next.x = max(0, min(1.0 - origin.w, origin.x + dx))
                                 next.y = max(0, min(1.0 - origin.h, origin.y + dy))
-                                crop = next.clamped()
+                                subCrop = next.clamped()
                             }
                             .onEnded { _ in
                                 moveOrigin = nil
@@ -438,26 +436,26 @@ struct RegionCropOverlayView: View {
                     )
 
                 // Top-left handle
-                cropHandle(at: CGPoint(x: rect.minX, y: rect.minY)) { pt in
-                    let nx = max(0, min(crop.x + crop.w - 0.15, pt.x / w))
-                    let ny = max(0, min(crop.y + crop.h - 0.15, pt.y / h))
-                    let right = crop.x + crop.w
-                    let bottom = crop.y + crop.h
-                    crop = CropRect(x: nx, y: ny, w: right - nx, h: bottom - ny).clamped()
+                cropHandle(at: clampedHandlePoint(CGPoint(x: selRect.minX, y: selRect.minY), in: geo.size)) { pt in
+                    let nx = max(0, min(subCrop.x + subCrop.w - 0.15, (pt.x - vRect.minX) / max(1, vRect.width)))
+                    let ny = max(0, min(subCrop.y + subCrop.h - 0.15, (pt.y - vRect.minY) / max(1, vRect.height)))
+                    let right = subCrop.x + subCrop.w
+                    let bottom = subCrop.y + subCrop.h
+                    subCrop = CropRect(x: nx, y: ny, w: right - nx, h: bottom - ny).clamped()
                 }
 
                 // Bottom-right handle
-                cropHandle(at: CGPoint(x: rect.maxX, y: rect.maxY)) { pt in
-                    let right = max(crop.x + 0.15, min(1.0, pt.x / w))
-                    let bottom = max(crop.y + 0.15, min(1.0, pt.y / h))
-                    crop = CropRect(x: crop.x, y: crop.y, w: right - crop.x, h: bottom - crop.y).clamped()
+                cropHandle(at: clampedHandlePoint(CGPoint(x: selRect.maxX, y: selRect.maxY), in: geo.size)) { pt in
+                    let right = max(subCrop.x + 0.15, min(1.0, (pt.x - vRect.minX) / max(1, vRect.width)))
+                    let bottom = max(subCrop.y + 0.15, min(1.0, (pt.y - vRect.minY) / max(1, vRect.height)))
+                    subCrop = CropRect(x: subCrop.x, y: subCrop.y, w: right - subCrop.x, h: bottom - subCrop.y).clamped()
                 }
 
                 // Controls bar
                 VStack {
                     Spacer()
                     HStack(spacing: 12) {
-                        Text(String(format: "Kivágás: %.0f%% × %.0f%%", crop.w * 100, crop.h * 100))
+                        Text(String(format: "Kivágás: %.0f%% × %.0f%%", composedCrop.w * 100, composedCrop.h * 100))
                             .font(.caption.monospaced().bold())
                             .foregroundColor(.white)
 
@@ -472,7 +470,7 @@ struct RegionCropOverlayView: View {
                         .buttonStyle(.bordered)
 
                         Button("Alkalmaz") {
-                            onApply(crop.clamped())
+                            onApply(composedCrop)
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -483,6 +481,51 @@ struct RegionCropOverlayView: View {
             }
             .coordinateSpace(name: "cropSpace")
         }
+    }
+
+    private func displayedVideoRect(in stage: CGSize) -> CGRect {
+        let sw = max(1, stage.width)
+        let sh = max(1, stage.height)
+        let aspect = max(0.1, videoAspect)
+        let stageRatio = sw / sh
+        let rx: CGFloat, ry: CGFloat, rw: CGFloat, rh: CGFloat
+
+        if videoFillsScreen {
+            if aspect > stageRatio {
+                rh = sh
+                rw = sh * aspect
+                rx = (sw - rw) / 2.0
+                ry = 0
+            } else {
+                rw = sw
+                rh = sw / aspect
+                rx = 0
+                ry = (sh - rh) / 2.0
+            }
+        } else if aspect > stageRatio {
+            rw = sw
+            rh = sw / aspect
+            rx = 0
+            ry = (sh - rh) / 2.0
+        } else {
+            rh = sh
+            rw = sh * aspect
+            rx = (sw - rw) / 2.0
+            ry = 0
+        }
+
+        let cx = sw / 2.0
+        let cy = sh / 2.0
+        let vx = cx + (rx - cx) * zoomScale + panOffset.width
+        let vy = cy + (ry - cy) * zoomScale + panOffset.height
+        return CGRect(x: vx, y: vy, width: rw * zoomScale, height: rh * zoomScale)
+    }
+
+    private func clampedHandlePoint(_ pt: CGPoint, in size: CGSize) -> CGPoint {
+        CGPoint(
+            x: max(18, min(max(18, size.width - 18), pt.x)),
+            y: max(18, min(max(18, size.height - 18), pt.y))
+        )
     }
 
     private func cropHandle(at point: CGPoint, onDrag: @escaping (CGPoint) -> Void) -> some View {
@@ -512,8 +555,6 @@ private enum AncestorScrollLock {
                 scroll.isScrollEnabled = enabled
                 scroll.panGestureRecognizer.isEnabled = enabled
             }
-            // The settings sheet dismisses with a pan on a container above the Form.
-            // Leaving that pan enabled lets a downward stroke pull the whole window away.
             if !(node is UIScrollView) {
                 for gesture in node.gestureRecognizers ?? [] where gesture is UIPanGestureRecognizer {
                     gesture.isEnabled = enabled
@@ -566,6 +607,7 @@ struct PressureCurveEditorView: View {
     @State private var liveMappedPressure: CGFloat = 0
     @State private var curveDragActive = false
     @State private var pressurePadActive = false
+    @State private var clearTrigger = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -585,7 +627,7 @@ struct PressureCurveEditorView: View {
                     .foregroundColor(.cyan)
             }
 
-            // Interactive curve canvas
+            // Interactive curve canvas with axis markings
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
                 let h = max(1, geo.size.height)
@@ -595,7 +637,6 @@ struct PressureCurveEditorView: View {
                         .fill(Color.black.opacity(0.35))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.15), lineWidth: 1))
 
-                    // Grid lines
                     Path { p in
                         for step in [0.25, 0.5, 0.75] {
                             p.move(to: CGPoint(x: w * step, y: 0))
@@ -606,14 +647,12 @@ struct PressureCurveEditorView: View {
                     }
                     .stroke(Color.white.opacity(0.1), lineWidth: 0.75)
 
-                    // Diagonal linear reference
                     Path { p in
                         p.move(to: CGPoint(x: 0, y: h))
                         p.addLine(to: CGPoint(x: w, y: 0))
                     }
                     .stroke(Color.white.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
 
-                    // Sampled curve path
                     Path { p in
                         let samples = 48
                         for i in 0...samples {
@@ -625,7 +664,28 @@ struct PressureCurveEditorView: View {
                     }
                     .stroke(Color.cyan, lineWidth: 2.5)
 
-                    // 3 draggable control points
+                    // Subtle axis markings
+                    VStack {
+                        HStack {
+                            Text("100%")
+                                .font(.system(size: 9).monospaced())
+                                .foregroundColor(.secondary)
+                            Spacer()
+                        }
+                        Spacer()
+                        HStack {
+                            Text("0%")
+                                .font(.system(size: 9).monospaced())
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Text("Bemenet → 100%")
+                                .font(.system(size: 9).monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(6)
+                    .allowsHitTesting(false)
+
                     controlHandle(x: curve.p1x, y: curve.p1y, w: w, h: h, xRange: 0.08...0.42) { nx, ny in
                         curve.p1x = nx; curve.p1y = ny; curve.save()
                     }
@@ -640,22 +700,46 @@ struct PressureCurveEditorView: View {
             .frame(height: 150)
             .coordinateSpace(name: "curveSpace")
 
-            // Live Apple Pencil test pad
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Élő nyomás-tesztmező (rajzolj ide Apple Pencillel):")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                PressureTestPadRepresentable(
-                    curve: curve,
-                    onSample: { raw, mapped in
-                        liveRawPressure = raw
-                        liveMappedPressure = mapped
-                    },
-                    onStrokeActive: { active in
-                        pressurePadActive = active
+            // Live Apple Pencil test pad with Clear button & markings
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Élő nyomás-tesztmező (rajzolj ide Apple Pencillel):")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Törlés") {
+                        clearTrigger += 1
+                        liveRawPressure = 0
+                        liveMappedPressure = 0
                     }
-                )
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                ZStack {
+                    PressureTestPadRepresentable(
+                        curve: curve,
+                        clearTrigger: clearTrigger,
+                        onSample: { raw, mapped in
+                            liveRawPressure = raw
+                            liveMappedPressure = mapped
+                        },
+                        onStrokeActive: { active in
+                            pressurePadActive = active
+                        }
+                    )
+                    VStack {
+                        HStack {
+                            Text("Vékony (0%) → Vastag (100%)")
+                                .font(.system(size: 9).monospaced())
+                                .foregroundColor(.secondary.opacity(0.75))
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(6)
+                    .allowsHitTesting(false)
+                }
                 .frame(height: 128)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.4), lineWidth: 1))
@@ -704,14 +788,18 @@ struct PressureCurveEditorView: View {
 
 private struct PressureTestPadRepresentable: UIViewRepresentable {
     let curve: PressureCurveConfig
+    let clearTrigger: Int
     let onSample: (CGFloat, CGFloat) -> Void
     let onStrokeActive: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PressureTestPadUIView {
         let v = PressureTestPadUIView()
         v.curve = curve
         v.onSample = onSample
         v.onStrokeActive = onStrokeActive
+        context.coordinator.lastClearTrigger = clearTrigger
         return v
     }
 
@@ -719,6 +807,14 @@ private struct PressureTestPadRepresentable: UIViewRepresentable {
         uiView.curve = curve
         uiView.onSample = onSample
         uiView.onStrokeActive = onStrokeActive
+        if context.coordinator.lastClearTrigger != clearTrigger {
+            context.coordinator.lastClearTrigger = clearTrigger
+            uiView.clearStrokes()
+        }
+    }
+
+    final class Coordinator {
+        var lastClearTrigger = 0
     }
 }
 
@@ -750,6 +846,12 @@ private final class PressureTestPadUIView: UIView {
         isExclusiveTouch = true
     }
 
+    func clearStrokes() {
+        segments.removeAll()
+        lastPoint = nil
+        setNeedsDisplay()
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
@@ -759,7 +861,6 @@ private final class PressureTestPadUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
-        // Lock before the sheet's dismiss pan can recognize the downward stroke.
         AncestorScrollLock.setEnabled(false, from: self)
         onStrokeActive?(true)
         segments.removeAll()
@@ -802,10 +903,11 @@ private final class PressureTestPadUIView: UIView {
 
     @discardableResult
     private func report(_ touch: UITouch) -> (CGFloat, CGFloat) {
-        let raw: CGFloat = touch.maximumPossibleForce > 0
+        // Uniform 1.0 when hardware pressure is not supported on this device/stylus.
+        let raw: CGFloat = (touch.type == .pencil && touch.maximumPossibleForce > 0)
             ? min(1.0, max(0.001, touch.force / touch.maximumPossibleForce))
-            : 0.5
-        let mapped = curve.evaluate(raw)
+            : 1.0
+        let mapped = raw >= 1.0 ? 1.0 : curve.evaluate(raw)
         onSample?(raw, mapped)
         return (raw, mapped)
     }
@@ -823,14 +925,70 @@ private final class PressureTestPadUIView: UIView {
     }
 }
 
-// MARK: - ExpressKey Editor Sheet
+// MARK: - Unified Key Combo Selector Helper
 
-struct ExpressKeyEditorSheet: View {
+private struct ComboEditorControls: View {
+    @Binding var ctrl: Bool
+    @Binding var shift: Bool
+    @Binding var alt: Bool
+    @Binding var win: Bool
+    @Binding var selectedKeyIndex: Int
+    @State private var typedKeyText: String = ""
+
+    var currentCombo: [Int] {
+        let vk = MacroKeyCatalog.keys.indices.contains(selectedKeyIndex)
+            ? MacroKeyCatalog.keys[selectedKeyIndex].vk
+            : 0x46
+        return MacroKeyCatalog.combo(ctrl: ctrl, shift: shift, alt: alt, win: win, keyVk: vk)
+    }
+
+    var body: some View {
+        Toggle("Ctrl", isOn: $ctrl)
+        Toggle("Shift", isOn: $shift)
+        Toggle("Alt", isOn: $alt)
+        Toggle("Win", isOn: $win)
+
+        Picker("Billentyű", selection: $selectedKeyIndex) {
+            ForEach(MacroKeyCatalog.keys.indices, id: \.self) { idx in
+                Text(MacroKeyCatalog.keys[idx].name).tag(idx)
+            }
+        }
+        .onChange(of: selectedKeyIndex) { idx in
+            if MacroKeyCatalog.keys.indices.contains(idx) {
+                let name = MacroKeyCatalog.keys[idx].name
+                if typedKeyText.caseInsensitiveCompare(name) != .orderedSame {
+                    typedKeyText = ""
+                }
+            }
+        }
+
+        TextField("Gyorskeresés (pl. Q, B, F5, Space)", text: $typedKeyText)
+            .textInputAutocapitalization(.characters)
+            .autocorrectionDisabled(true)
+            .onChange(of: typedKeyText) { value in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, let vk = MacroKeyCatalog.vk(forCharacter: trimmed),
+                      let idx = MacroKeyCatalog.keys.firstIndex(where: { $0.vk == vk }) else {
+                    return
+                }
+                if selectedKeyIndex != idx {
+                    selectedKeyIndex = idx
+                }
+            }
+
+        Text("Kombináció: \(ExpressKeyStore.describeCombo(currentCombo))")
+            .font(.caption.monospaced())
+            .foregroundColor(.cyan)
+    }
+}
+
+// MARK: - ExpressKey Editor View (Navigated inside Settings NavigationStack)
+
+struct ExpressKeyEditorView: View {
     let profileId: String
     let profileTitle: String
     let blenderMode: BlenderWorkspaceMode
     @ObservedObject var store: ExpressKeyStore
-    let onClose: () -> Void
 
     @State private var items: [CustomExpressKey] = []
     @State private var newLabel: String = ""
@@ -840,109 +998,136 @@ struct ExpressKeyEditorSheet: View {
     @State private var modShift = false
     @State private var modAlt = false
     @State private var modWin = false
-    @State private var selectedKeyIndex = 0
-    @State private var customKeyText = ""
+    @State private var selectedKeyIndex = 5 // F
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Aktív profil: \(profileTitle)") {
-                    ForEach($items) { $item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                TextField("Felirat", text: $item.label)
-                                    .textFieldStyle(.roundedBorder)
-                                Spacer()
-                                Toggle("Tartás", isOn: $item.isHold)
-                                    .labelsHidden()
-                                Text(item.isHold ? "Hold" : (item.isModal ? "Modal" : "Tap"))
-                                    .font(.caption.monospaced())
-                                    .foregroundColor(.secondary)
-                            }
-                            Text(ExpressKeyStore.describeCombo(item.vks))
-                                .font(.caption2.monospaced())
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .onDelete { offsets in
-                        items.remove(atOffsets: offsets)
-                        save()
-                    }
-                }
-
-                Section("Új gomb hozzáadása") {
-                    TextField("Gomb felirata (pl. Mentés)", text: $newLabel)
-
-                    Toggle("Ctrl", isOn: $modCtrl)
-                    Toggle("Shift", isOn: $modShift)
-                    Toggle("Alt", isOn: $modAlt)
-                    Toggle("Win", isOn: $modWin)
-
-                    Picker("Billentyű", selection: $selectedKeyIndex) {
-                        ForEach(MacroKeyCatalog.keys.indices, id: \.self) { idx in
-                            Text(MacroKeyCatalog.keys[idx].name).tag(idx)
-                        }
-                    }
-
-                    TextField("Vagy írj be egy billentyűt (pl. Q, B, F5)", text: $customKeyText)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled(true)
-
-                    Text("Kombináció: \(ExpressKeyStore.describeCombo(pendingCombo))")
-                        .font(.caption.monospaced())
-                        .foregroundColor(.cyan)
-
-                    HStack {
-                        Button("Alt+Q") { applyQuickMacro(label: "Alt+Q", ctrl: false, shift: false, alt: true, win: false, key: "Q") }
-                        Button("Ctrl+B") { applyQuickMacro(label: "Ctrl+B", ctrl: true, shift: false, alt: false, win: false, key: "B") }
-                        Button("Ctrl+Z") { applyQuickMacro(label: "Undo", ctrl: true, shift: false, alt: false, win: false, key: "Z") }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Toggle("Tartás (Hold) mód", isOn: $newIsHold)
-                    Toggle("Modális húzás (pl. Blender F)", isOn: $newIsModal)
-                        .disabled(newIsHold)
-
-                    Button("Hozzáadás") {
-                        addPendingKey()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(pendingCombo.isEmpty)
-                }
-
-                Section {
-                    Button(AppProfile(rawValue: profileId) == nil ? "Egyedi profil gombjainak törlése" : "Alapértelmezett gombok visszaállítása", role: .destructive) {
-                        store.resetToDefaults(forProfileId: profileId, blenderMode: blenderMode)
-                        items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
-                    }
-                }
-            }
-            .navigationTitle("ExpressKeys Szerkesztő")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Kész") {
-                        save()
-                        onClose()
-                    }
-                }
-            }
-            .onAppear {
-                items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
-            }
+    private var profileQuickMacros: [(label: String, ctrl: Bool, shift: Bool, alt: Bool, win: Bool, key: String)] {
+        if profileId == AppProfile.blender.rawValue {
+            return [
+                ("Méret (F)", false, false, false, false, "F"),
+                ("Erő (Shift+F)", false, true, false, false, "F"),
+                ("Alt+Q", false, false, true, false, "Q"),
+                ("Ctrl+B", true, false, false, false, "B")
+            ]
         }
+        if profileId == AppProfile.krita.rawValue || profileId == AppProfile.photoshop.rawValue {
+            return [
+                ("Kisebb [", false, false, false, false, "["),
+                ("Nagyobb ]", false, false, false, false, "]"),
+                ("Mentés", true, false, false, false, "S"),
+                ("Undo", true, false, false, false, "Z")
+            ]
+        }
+        if profileId == AppProfile.zbrush.rawValue {
+            return [
+                ("Méret (S)", false, false, false, false, "S"),
+                ("PolyF", false, true, false, false, "F"),
+                ("Solo", false, true, false, false, "S"),
+                ("Frame (F)", false, false, false, false, "F")
+            ]
+        }
+        return [
+            ("Esc", false, false, false, false, "Esc"),
+            ("Enter", false, false, false, false, "Enter"),
+            ("Delete", false, false, false, false, "Delete"),
+            ("Undo", true, false, false, false, "Z")
+        ]
     }
 
-    private var pendingCombo: [Int] {
-        let typed = customKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keyVk: Int
-        if !typed.isEmpty, let vk = MacroKeyCatalog.vk(forCharacter: typed) {
-            keyVk = vk
-        } else if MacroKeyCatalog.keys.indices.contains(selectedKeyIndex) {
-            keyVk = MacroKeyCatalog.keys[selectedKeyIndex].vk
-        } else {
-            return []
+    var body: some View {
+        Form {
+            Section("Aktív profil: \(profileTitle)") {
+                ForEach($items) { $item in
+                    NavigationLink {
+                        ExpressKeyDetailEditorView(item: $item)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.label)
+                                    .font(.body.weight(.semibold))
+                                Text(ExpressKeyStore.describeCombo(item.vks))
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Text(item.isHold ? "Hold" : (item.isModal ? "Modal" : "Tap"))
+                                .font(.caption.monospaced())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.16), in: Capsule())
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    items.remove(atOffsets: offsets)
+                }
+                .onMove { source, dest in
+                    items.move(fromOffsets: source, toOffset: dest)
+                }
+            }
+
+            Section("Új gomb hozzáadása") {
+                TextField("Gomb felirata (pl. Mentés)", text: $newLabel)
+
+                ComboEditorControls(
+                    ctrl: $modCtrl,
+                    shift: $modShift,
+                    alt: $modAlt,
+                    win: $modWin,
+                    selectedKeyIndex: $selectedKeyIndex
+                )
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(profileQuickMacros, id: \.label) { macro in
+                            Button(macro.label) {
+                                applyQuickMacro(
+                                    label: macro.label,
+                                    ctrl: macro.ctrl,
+                                    shift: macro.shift,
+                                    alt: macro.alt,
+                                    win: macro.win,
+                                    key: macro.key
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+
+                Toggle("Tartás (Hold) mód", isOn: $newIsHold)
+                Toggle("Modális húzás (pl. Blender F)", isOn: $newIsModal)
+                    .disabled(newIsHold)
+
+                Button("Hozzáadás") {
+                    addPendingKey()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            Section {
+                Button(
+                    AppProfile(rawValue: profileId) == nil
+                        ? "Egyedi profil gombjainak alaphelyzetbe állítása"
+                        : "Alapértelmezett gombok visszaállítása",
+                    role: .destructive
+                ) {
+                    store.resetToDefaults(forProfileId: profileId, blenderMode: blenderMode)
+                    items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
+                }
+            }
         }
-        return MacroKeyCatalog.combo(ctrl: modCtrl, shift: modShift, alt: modAlt, win: modWin, keyVk: keyVk)
+        .navigationTitle("ExpressKeys Szerkesztő")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                EditButton()
+            }
+        }
+        .onAppear {
+            items = store.keys(forProfileId: profileId, blenderMode: blenderMode)
+        }
+        .onChange(of: items) { updated in
+            store.setKeys(updated, forProfileId: profileId, blenderMode: blenderMode)
+        }
     }
 
     private func applyQuickMacro(label: String, ctrl: Bool, shift: Bool, alt: Bool, win: Bool, key: String) {
@@ -951,15 +1136,16 @@ struct ExpressKeyEditorSheet: View {
         modShift = shift
         modAlt = alt
         modWin = win
-        customKeyText = key
         if let idx = MacroKeyCatalog.keys.firstIndex(where: { $0.name.caseInsensitiveCompare(key) == .orderedSame }) {
             selectedKeyIndex = idx
         }
     }
 
     private func addPendingKey() {
-        let combo = pendingCombo
-        guard !combo.isEmpty else { return }
+        let vk = MacroKeyCatalog.keys.indices.contains(selectedKeyIndex)
+            ? MacroKeyCatalog.keys[selectedKeyIndex].vk
+            : 0x46
+        let combo = MacroKeyCatalog.combo(ctrl: modCtrl, shift: modShift, alt: modAlt, win: modWin, keyVk: vk)
         let title = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalLabel = title.isEmpty ? ExpressKeyStore.describeCombo(combo) : title
         items.append(
@@ -972,11 +1158,239 @@ struct ExpressKeyEditorSheet: View {
             )
         )
         newLabel = ""
-        customKeyText = ""
-        save()
+    }
+}
+
+private struct ExpressKeyDetailEditorView: View {
+    @Binding var item: CustomExpressKey
+
+    @State private var ctrl = false
+    @State private var shift = false
+    @State private var alt = false
+    @State private var win = false
+    @State private var selectedKeyIndex = 0
+    @State private var loaded = false
+
+    var body: some View {
+        Form {
+            Section("Gomb adatai") {
+                TextField("Felirat", text: $item.label)
+                Toggle("Tartás (Hold) mód", isOn: $item.isHold)
+                    .onChange(of: item.isHold) { hold in
+                        if hold { item.isModal = false }
+                    }
+                Toggle("Modális húzás (pl. Blender F)", isOn: $item.isModal)
+                    .disabled(item.isHold)
+            }
+
+            Section("Billentyűkombináció") {
+                ComboEditorControls(
+                    ctrl: $ctrl,
+                    shift: $shift,
+                    alt: $alt,
+                    win: $win,
+                    selectedKeyIndex: $selectedKeyIndex
+                )
+            }
+        }
+        .navigationTitle(item.label.isEmpty ? "Gomb szerkesztése" : item.label)
+        .onAppear {
+            guard !loaded else { return }
+            let split = MacroKeyCatalog.splitCombo(item.vks)
+            ctrl = split.ctrl
+            shift = split.shift
+            alt = split.alt
+            win = split.win
+            if let idx = MacroKeyCatalog.keys.firstIndex(where: { $0.vk == split.keyVk }) {
+                selectedKeyIndex = idx
+            }
+            loaded = true
+        }
+        .onChange(of: ctrl) { _ in syncCombo() }
+        .onChange(of: shift) { _ in syncCombo() }
+        .onChange(of: alt) { _ in syncCombo() }
+        .onChange(of: win) { _ in syncCombo() }
+        .onChange(of: selectedKeyIndex) { _ in syncCombo() }
     }
 
-    private func save() {
-        store.setKeys(items, forProfileId: profileId, blenderMode: blenderMode)
+    private func syncCombo() {
+        guard loaded, MacroKeyCatalog.keys.indices.contains(selectedKeyIndex) else { return }
+        let vk = MacroKeyCatalog.keys[selectedKeyIndex].vk
+        item.vks = MacroKeyCatalog.combo(ctrl: ctrl, shift: shift, alt: alt, win: win, keyVk: vk)
+    }
+}
+
+// MARK: - Customizable Pie Menu Editor View (Navigated inside Settings NavigationStack)
+
+struct PieMenuEditorView: View {
+    let profileId: String
+    let profileTitle: String
+    let blenderMode: BlenderWorkspaceMode
+    @ObservedObject var store: PieMenuStore
+
+    @State private var slices: [CustomPieSlice] = []
+
+    var body: some View {
+        Form {
+            Section("Aktív profil: \(profileTitle)") {
+                ForEach($slices) { $slice in
+                    NavigationLink {
+                        PieSliceDetailEditorView(slice: $slice)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: slice.icon)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .background(slice.color.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(slice.title)
+                                    .font(.body.weight(.semibold))
+                                Text(slice.action.shortDescription)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button("Alapértelmezett Pie visszaállítása", role: .destructive) {
+                    store.resetToDefaults(forProfileId: profileId, blenderMode: blenderMode)
+                    slices = store.slices(forProfileId: profileId, blenderMode: blenderMode)
+                }
+            }
+        }
+        .navigationTitle("Pie Menü Szerkesztő")
+        .onAppear {
+            slices = store.slices(forProfileId: profileId, blenderMode: blenderMode)
+        }
+        .onChange(of: slices) { updated in
+            if updated.count == 8 {
+                store.setSlices(updated, forProfileId: profileId, blenderMode: blenderMode)
+            }
+        }
+    }
+}
+
+private struct PieSliceDetailEditorView: View {
+    @Binding var slice: CustomPieSlice
+
+    private enum ActionKind: String, CaseIterable, Identifiable {
+        case builtIn = "Beépített művelet"
+        case keyCombo = "Billentyűkombináció"
+
+        var id: String { rawValue }
+    }
+
+    @State private var actionKind: ActionKind = .builtIn
+    @State private var builtInAction: PieBuiltInAction = .undo
+    @State private var isModal = false
+    @State private var ctrl = false
+    @State private var shift = false
+    @State private var alt = false
+    @State private var win = false
+    @State private var selectedKeyIndex = 5
+    @State private var loaded = false
+
+    var body: some View {
+        Form {
+            Section("Megjelenés") {
+                TextField("Szelet felirata", text: $slice.title)
+
+                Picker("Szín", selection: $slice.tintName) {
+                    ForEach(PieTintPreset.allCases) { preset in
+                        HStack {
+                            Circle()
+                                .fill(preset.color)
+                                .frame(width: 12, height: 12)
+                            Text(preset.displayName)
+                        }
+                        .tag(preset.rawValue)
+                    }
+                }
+
+                Picker("Ikon", selection: $slice.icon) {
+                    ForEach(PieIconCatalog.symbols, id: \.name) { sym in
+                        Label(sym.label, systemImage: sym.name).tag(sym.name)
+                    }
+                }
+            }
+
+            Section("Művelet") {
+                Picker("Típus", selection: $actionKind) {
+                    ForEach(ActionKind.allCases) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if actionKind == .builtIn {
+                    Picker("Beépített művelet", selection: $builtInAction) {
+                        ForEach(PieBuiltInAction.allCases) { act in
+                            Text(act.displayName).tag(act)
+                        }
+                    }
+                } else {
+                    ComboEditorControls(
+                        ctrl: $ctrl,
+                        shift: $shift,
+                        alt: $alt,
+                        win: $win,
+                        selectedKeyIndex: $selectedKeyIndex
+                    )
+                    Toggle("Modális húzás (pl. Blender F)", isOn: $isModal)
+                }
+            }
+        }
+        .navigationTitle(slice.title.isEmpty ? "Szelet szerkesztése" : slice.title)
+        .onAppear {
+            guard !loaded else { return }
+            switch slice.action {
+            case .builtIn(let act):
+                actionKind = .builtIn
+                builtInAction = act
+            case .keyCombo(let vks):
+                actionKind = .keyCombo
+                isModal = false
+                loadCombo(vks)
+            case .modalAdjust(let vks):
+                actionKind = .keyCombo
+                isModal = true
+                loadCombo(vks)
+            }
+            loaded = true
+        }
+        .onChange(of: actionKind) { _ in syncAction() }
+        .onChange(of: builtInAction) { _ in syncAction() }
+        .onChange(of: isModal) { _ in syncAction() }
+        .onChange(of: ctrl) { _ in syncAction() }
+        .onChange(of: shift) { _ in syncAction() }
+        .onChange(of: alt) { _ in syncAction() }
+        .onChange(of: win) { _ in syncAction() }
+        .onChange(of: selectedKeyIndex) { _ in syncAction() }
+    }
+
+    private func loadCombo(_ vks: [Int]) {
+        let split = MacroKeyCatalog.splitCombo(vks)
+        ctrl = split.ctrl
+        shift = split.shift
+        alt = split.alt
+        win = split.win
+        if let idx = MacroKeyCatalog.keys.firstIndex(where: { $0.vk == split.keyVk }) {
+            selectedKeyIndex = idx
+        }
+    }
+
+    private func syncAction() {
+        guard loaded else { return }
+        if actionKind == .builtIn {
+            slice.action = .builtIn(builtInAction)
+        } else if MacroKeyCatalog.keys.indices.contains(selectedKeyIndex) {
+            let vk = MacroKeyCatalog.keys[selectedKeyIndex].vk
+            let vks = MacroKeyCatalog.combo(ctrl: ctrl, shift: shift, alt: alt, win: win, keyVk: vk)
+            slice.action = isModal ? .modalAdjust(vks: vks) : .keyCombo(vks: vks)
+        }
     }
 }

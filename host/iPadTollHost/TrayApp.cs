@@ -1,15 +1,21 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using QRCoder;
 
 namespace iPadTollHost;
 
 public sealed class TrayApplicationContext : ApplicationContext
 {
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
     private readonly HostServer _server;
     private readonly UsbmuxdBridge _usbBridge;
     private readonly NotifyIcon _trayIcon;
+    private readonly Icon _ownedTrayIcon;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _revokeItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly System.Windows.Forms.Timer _statusTimer;
     private QrPairingForm? _qrForm;
@@ -20,6 +26,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _usbBridge = usbBridge;
 
         _statusItem = new ToolStripMenuItem("Állapot: Várakozás kapcsolatra...") { Enabled = false };
+        _revokeItem = new ToolStripMenuItem($"Mentett iPadek visszavonása ({_server.TrustedDeviceCount})", null, (_, _) => RevokeTrustedDevicesNow());
         _autoStartItem = new ToolStripMenuItem("Indítás a Windows-szal")
         {
             Checked = HostConfig.IsAutoStartEnabled(),
@@ -40,15 +47,17 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Tűzfal szabály hozzáadása", null, (_, _) => AddFirewallRuleNow());
         menu.Items.Add("iPad virtuális kijelző bekapcsolása", null, (_, _) => ToggleVirtualDisplay(true));
         menu.Items.Add("iPad virtuális kijelző kikapcsolása", null, (_, _) => ToggleVirtualDisplay(false));
+        menu.Items.Add(_revokeItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_autoStartItem);
         menu.Items.Add("Újraindítás", null, (_, _) => RestartApp());
         menu.Items.Add("Kilépés", null, (_, _) => ExitApp());
 
+        _ownedTrayIcon = CreateTrayIcon();
         _trayIcon = new NotifyIcon
         {
-            Icon = CreateTrayIcon(),
-            Text = $"iPad Toll v2.0 (Port {_server.Port})",
+            Icon = _ownedTrayIcon,
+            Text = $"iPad Toll v2.1.3 (Port {_server.Port})",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -74,7 +83,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         string pinInfo = _server.NoPin ? "PIN kikapcsolva" : $"PIN: {_server.SessionPin}";
         _trayIcon.ShowBalloonTip(
             4000,
-            "iPad Toll v2.0 elindult",
+            "iPad Toll v2.1.3 elindult",
             $"IP: {primaryIp}:{_server.Port}  |  {pinInfo}\nKattints az ikonra a QR-kódhoz!",
             ToolTipIcon.Info);
     }
@@ -87,7 +96,21 @@ public sealed class TrayApplicationContext : ApplicationContext
             : $"{v.ActiveEncoder} ({v.ActiveCodec.ToUpperInvariant()}) {v.CurrentFps} FPS, {v.ActiveBitrateMbps:0.#} Mbps";
         string usb = _usbBridge.IsConnected ? "USB-C: Aktív" : _usbBridge.StatusText;
         _statusItem.Text = $"Enkóder: {enc} | Kliensek: {_server.ConnectedClientCount} | {usb}";
+        _revokeItem.Text = $"Mentett iPadek visszavonása ({_server.TrustedDeviceCount})";
         _qrForm?.RefreshLiveStatus(enc, usb);
+    }
+
+    private void RevokeTrustedDevicesNow()
+    {
+        int removed = _server.RevokeTrustedDevices();
+        _revokeItem.Text = $"Mentett iPadek visszavonása ({_server.TrustedDeviceCount})";
+        MessageBox.Show(
+            removed > 0
+                ? $"{removed} mentett iPad hozzáférési token visszavonva. Új csatlakozáshoz PIN vagy QR szükséges."
+                : "Jelenleg nincs mentett iPad eszköz.",
+            "iPad Toll — Eszközök visszavonása",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private void CheckFirewallNow()
@@ -160,11 +183,12 @@ public sealed class TrayApplicationContext : ApplicationContext
         _statusTimer.Dispose();
         if (_qrForm != null && !_qrForm.IsDisposed)
         {
-            _qrForm.Close();
+            _qrForm.ForceClose();
             _qrForm.Dispose();
         }
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _ownedTrayIcon.Dispose();
         Program.ShutdownAll();
     }
 
@@ -190,7 +214,15 @@ public sealed class TrayApplicationContext : ApplicationContext
             g.FillEllipse(tipBrush, 7, 21, 5, 5);
         }
         IntPtr hIcon = bmp.GetHicon();
-        return Icon.FromHandle(hIcon);
+        try
+        {
+            using Icon temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
     }
 }
 
@@ -203,13 +235,14 @@ public sealed class QrPairingForm : Form
     private readonly Label _pinLabel;
     private readonly Label _fpLabel;
     private readonly Label _statusLabel;
+    private bool _allowClose;
 
     public QrPairingForm(HostServer server, UsbmuxdBridge usbBridge)
     {
         _server = server;
         _usbBridge = usbBridge;
 
-        Text = "iPad Toll v2.0 — Párosítás (QR & PIN)";
+        Text = "iPad Toll v2.1.3 — Párosítás (QR & PIN)";
         ClientSize = new Size(420, 560);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -320,7 +353,7 @@ public sealed class QrPairingForm : Form
 
         FormClosing += (_, e) =>
         {
-            if (e.CloseReason == CloseReason.UserClosing)
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 Hide();
@@ -328,6 +361,12 @@ public sealed class QrPairingForm : Form
         };
 
         RenderQr();
+    }
+
+    public void ForceClose()
+    {
+        _allowClose = true;
+        Close();
     }
 
     private string SelectedIp => _ipCombo.SelectedItem as string ?? "127.0.0.1";

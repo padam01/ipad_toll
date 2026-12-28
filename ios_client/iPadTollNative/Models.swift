@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import SwiftUI
 
 // MARK: - Transport & Stream Enums
 
@@ -60,6 +61,17 @@ struct CropRect: Codable, Equatable {
         return CropRect(x: cx, y: cy, w: cw, h: ch)
     }
 
+    func composed(withSubCrop sub: CropRect) -> CropRect {
+        let c = clamped()
+        let s = sub.clamped()
+        return CropRect(
+            x: c.x + s.x * c.w,
+            y: c.y + s.y * c.h,
+            w: s.w * c.w,
+            h: s.h * c.h
+        ).clamped()
+    }
+
     func toDictionary() -> [String: Double] {
         let c = clamped()
         return ["x": c.x, "y": c.y, "w": c.w, "h": c.h]
@@ -94,6 +106,13 @@ struct CropRect: Codable, Equatable {
             return nil
         }
         return (w, h)
+    }
+
+    static func formatMonitorDisplayName(_ descriptor: String, index: Int) -> String {
+        if let size = parseMonitorSize(descriptor) {
+            return "Monitor \(index + 1) · \(size.width)×\(size.height)"
+        }
+        return "Monitor \(index + 1)"
     }
 }
 
@@ -146,6 +165,14 @@ struct SavedPC: Identifiable, Codable, Equatable {
     var useTLS: Bool
     var token: String
     var lastConnected: Date
+
+    var displayTitle: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == host {
+            return "Windows PC"
+        }
+        return trimmed
+    }
 }
 
 final class SavedPCStore: ObservableObject {
@@ -182,6 +209,11 @@ final class SavedPCStore: ObservableObject {
         }
     }
 
+    func find(host: String, port: Int) -> SavedPC? {
+        savedPCs.first { $0.host == host && $0.port == port }
+            ?? savedPCs.first { $0.host == host }
+    }
+
     func upsert(
         name: String? = nil,
         host: String,
@@ -194,7 +226,9 @@ final class SavedPCStore: ObservableObject {
         let key = "\(host):\(port)"
         if let idx = savedPCs.firstIndex(where: { $0.id == key }) {
             var item = savedPCs[idx]
-            if let name, !name.isEmpty { item.name = name }
+            if let name, !name.isEmpty, name != host || item.name.isEmpty || item.name == host {
+                item.name = name
+            }
             if !pin.isEmpty { item.pin = pin }
             if !fingerprint.isEmpty { item.fingerprint = fingerprint }
             item.useTLS = useTLS
@@ -221,6 +255,14 @@ final class SavedPCStore: ObservableObject {
         persist()
     }
 
+    func rename(host: String, port: Int, newName: String) {
+        let key = "\(host):\(port)"
+        guard let idx = savedPCs.firstIndex(where: { $0.id == key }) else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        savedPCs[idx].name = trimmed.isEmpty ? savedPCs[idx].host : trimmed
+        persist()
+    }
+
     func updateToken(host: String, port: Int, token: String) {
         guard !token.isEmpty, token != "usb" else { return }
         let key = "\(host):\(port)"
@@ -231,10 +273,13 @@ final class SavedPCStore: ObservableObject {
         }
     }
 
-    func clearToken(host: String, port: Int) {
+    func clearToken(host: String, port: Int, clearPin: Bool = false) {
         let key = "\(host):\(port)"
         if let idx = savedPCs.firstIndex(where: { $0.id == key }) {
             savedPCs[idx].token = ""
+            if clearPin {
+                savedPCs[idx].pin = ""
+            }
             persist()
         }
     }
@@ -261,10 +306,16 @@ enum PenToolMode {
 
 enum PressureMode: String, CaseIterable, Identifiable {
     case auto = "Automatikus (ajánlott)"
-    case on = "Mindig bekapcsolva"
     case off = "Kikapcsolva (Fix 100%)"
 
     var id: String { rawValue }
+
+    static func migrated(from raw: String) -> PressureMode {
+        if raw == "Mindig bekapcsolva" {
+            return .auto
+        }
+        return PressureMode(rawValue: raw) ?? .auto
+    }
 }
 
 enum FingerGestureMode: String, CaseIterable, Identifiable {
@@ -456,7 +507,8 @@ struct CustomExpressKey: Identifiable, Codable, Equatable {
 }
 
 final class ExpressKeyStore: ObservableObject {
-    private static let storageKey = "customExpressKeys_v2"
+    private static let storageKey = "customExpressKeys_v3"
+    private static let legacyStorageKey = "customExpressKeys_v2"
 
     /// Keyed by profile scope: e.g. `"Blender:Sculpt"`, `"Krita"`, `"Photoshop"`, `"ZBrush"`, `"CAD"`.
     @Published var overrides: [String: [CustomExpressKey]] = [:]
@@ -465,6 +517,22 @@ final class ExpressKeyStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([String: [CustomExpressKey]].self, from: data) {
             overrides = decoded
+        } else if let legacyData = UserDefaults.standard.data(forKey: Self.legacyStorageKey),
+                  let legacyDecoded = try? JSONDecoder().decode([String: [CustomExpressKey]].self, from: legacyData) {
+            // Migrate v2 overrides and append Undo/Redo if missing
+            var migrated: [String: [CustomExpressKey]] = [:]
+            for (scope, list) in legacyDecoded {
+                var next = list
+                if !next.contains(where: { $0.vks == [0x11, 0x5A] }) {
+                    next.append(CustomExpressKey(label: "Undo", vks: [0x11, 0x5A]))
+                }
+                if !next.contains(where: { $0.vks == [0x11, 0x10, 0x5A] }) {
+                    next.append(CustomExpressKey(label: "Redo", vks: [0x11, 0x10, 0x5A]))
+                }
+                migrated[scope] = next
+            }
+            overrides = migrated
+            persist()
         }
     }
 
@@ -489,7 +557,10 @@ final class ExpressKeyStore: ObservableObject {
         if let builtIn = AppProfile(rawValue: profileId) {
             return Self.defaultKeys(for: builtIn, blenderMode: blenderMode)
         }
-        return []
+        return [
+            CustomExpressKey(label: "Undo", vks: [0x11, 0x5A]),
+            CustomExpressKey(label: "Redo", vks: [0x11, 0x10, 0x5A])
+        ]
     }
 
     func setKeys(_ keys: [CustomExpressKey], forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) {
@@ -517,6 +588,9 @@ final class ExpressKeyStore: ObservableObject {
     }
 
     static func defaultKeys(for profile: AppProfile, blenderMode: BlenderWorkspaceMode) -> [CustomExpressKey] {
+        let undo = CustomExpressKey(label: "Undo", vks: [0x11, 0x5A])
+        let redo = CustomExpressKey(label: "Redo", vks: [0x11, 0x10, 0x5A])
+
         switch profile {
         case .blender:
             switch blenderMode {
@@ -528,7 +602,8 @@ final class ExpressKeyStore: ObservableObject {
                     CustomExpressKey(label: "Smooth", vks: [0x53]),
                     CustomExpressKey(label: "Clay", vks: [0x43]),
                     CustomExpressKey(label: "Mask", vks: [0x4D]),
-                    CustomExpressKey(label: "Dynto", vks: [0x11, 0x44])
+                    CustomExpressKey(label: "Dynto", vks: [0x11, 0x44]),
+                    undo, redo
                 ]
             case .object:
                 return [
@@ -538,7 +613,8 @@ final class ExpressKeyStore: ObservableObject {
                     CustomExpressKey(label: "Add", vks: [0x10, 0x41]),
                     CustomExpressKey(label: "Dup", vks: [0x10, 0x44]),
                     CustomExpressKey(label: "Del", vks: [0x58]),
-                    CustomExpressKey(label: "Tab", vks: [0x09])
+                    CustomExpressKey(label: "Tab", vks: [0x09]),
+                    undo, redo
                 ]
             case .edit:
                 return [
@@ -548,7 +624,8 @@ final class ExpressKeyStore: ObservableObject {
                     CustomExpressKey(label: "Loop", vks: [0x11, 0x52]),
                     CustomExpressKey(label: "Grab", vks: [0x47]),
                     CustomExpressKey(label: "All", vks: [0x41]),
-                    CustomExpressKey(label: "Tab", vks: [0x09])
+                    CustomExpressKey(label: "Tab", vks: [0x09]),
+                    undo, redo
                 ]
             case .grease:
                 return [
@@ -558,7 +635,8 @@ final class ExpressKeyStore: ObservableObject {
                     CustomExpressKey(label: "Play", vks: [0x20]),
                     CustomExpressKey(label: "Előző", vks: [0x25]),
                     CustomExpressKey(label: "Köv", vks: [0x27]),
-                    CustomExpressKey(label: "Tab", vks: [0x09])
+                    CustomExpressKey(label: "Tab", vks: [0x09]),
+                    undo, redo
                 ]
             }
         case .krita:
@@ -569,7 +647,8 @@ final class ExpressKeyStore: ObservableObject {
                 CustomExpressKey(label: "Nagyobb", vks: [0xDD]),
                 CustomExpressKey(label: "Tükör", vks: [0x4D]),
                 CustomExpressKey(label: "Töröl", vks: [0x2E]),
-                CustomExpressKey(label: "Pan", vks: [0x20], isHold: true)
+                CustomExpressKey(label: "Pan", vks: [0x20], isHold: true),
+                undo, redo
             ]
         case .photoshop:
             return [
@@ -579,7 +658,8 @@ final class ExpressKeyStore: ObservableObject {
                 CustomExpressKey(label: "Nagyobb", vks: [0xDD]),
                 CustomExpressKey(label: "Lasszó", vks: [0x4C]),
                 CustomExpressKey(label: "Szín", vks: [0x58]),
-                CustomExpressKey(label: "Kéz", vks: [0x20], isHold: true)
+                CustomExpressKey(label: "Kéz", vks: [0x20], isHold: true),
+                undo, redo
             ]
         case .zbrush:
             return [
@@ -588,8 +668,9 @@ final class ExpressKeyStore: ObservableObject {
                 CustomExpressKey(label: "Frame", vks: [0x46]),
                 CustomExpressKey(label: "Sym", vks: [0x58]),
                 CustomExpressKey(label: "PolyF", vks: [0x10, 0x46]),
-                CustomExpressKey(label: "Solo", vks: [0x53]),
-                CustomExpressKey(label: "Alt", vks: [0x12], isHold: true)
+                CustomExpressKey(label: "Solo", vks: [0x10, 0x53]),
+                CustomExpressKey(label: "Alt", vks: [0x12], isHold: true),
+                undo, redo
             ]
         case .cad:
             return [
@@ -599,7 +680,271 @@ final class ExpressKeyStore: ObservableObject {
                 CustomExpressKey(label: "Rot", vks: [0x52]),
                 CustomExpressKey(label: "Trim", vks: [0x54]),
                 CustomExpressKey(label: "Del", vks: [0x2E]),
-                CustomExpressKey(label: "Enter", vks: [0x0D])
+                CustomExpressKey(label: "Enter", vks: [0x0D]),
+                undo, redo
+            ]
+        }
+    }
+}
+
+// MARK: - Customizable 8-Slice Radial Pie Menu
+
+enum PieBuiltInAction: String, CaseIterable, Identifiable, Codable, Equatable {
+    case undo
+    case redo
+    case toggleNumpad
+    case toggleZen
+    case toggleFingerLock
+    case toggleEraser
+    case toggleOrbit
+    case toggleQuickKeys
+    case openCrop
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .undo: return "Visszavonás (Ctrl+Z)"
+        case .redo: return "Újra (Ctrl+Shift+Z)"
+        case .toggleNumpad: return "Numpad / Billentyűzet"
+        case .toggleZen: return "Zen mód"
+        case .toggleFingerLock: return "Ujj-zár (Csak Pencil)"
+        case .toggleEraser: return "Radír váltás"
+        case .toggleOrbit: return "MMB / Orbit váltás"
+        case .toggleQuickKeys: return "ExpressKeys mutatása/rejtése"
+        case .openCrop: return "Csak vászon kivágás"
+        }
+    }
+}
+
+enum PieSliceAction: Codable, Equatable {
+    case builtIn(PieBuiltInAction)
+    case keyCombo(vks: [Int])
+    case modalAdjust(vks: [Int])
+
+    var shortDescription: String {
+        switch self {
+        case .builtIn(let action):
+            return action.displayName
+        case .keyCombo(let vks):
+            return "Kombináció: \(ExpressKeyStore.describeCombo(vks))"
+        case .modalAdjust(let vks):
+            return "Modális húzás: \(ExpressKeyStore.describeCombo(vks))"
+        }
+    }
+}
+
+enum PieTintPreset: String, CaseIterable, Identifiable {
+    case cyan, orange, green, purple, pink, yellow, red
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .cyan: return "Cián"
+        case .orange: return "Narancs"
+        case .green: return "Zöld"
+        case .purple: return "Lila"
+        case .pink: return "Rózsaszín"
+        case .yellow: return "Sárga"
+        case .red: return "Piros"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .cyan: return .cyan
+        case .orange: return .orange
+        case .green: return .green
+        case .purple: return .purple
+        case .pink: return .pink
+        case .yellow: return .yellow
+        case .red: return .red
+        }
+    }
+}
+
+enum PieIconCatalog {
+    static let symbols: [(name: String, label: String)] = [
+        ("arrow.uturn.backward", "Undo"),
+        ("arrow.uturn.forward", "Redo"),
+        ("circle.dashed", "Méret"),
+        ("dial.medium", "Erő"),
+        ("paintbrush.pointed", "Ecset"),
+        ("eraser.fill", "Radír"),
+        ("hand.draw", "Grab / Kéz"),
+        ("wand.and.stars", "Smooth"),
+        ("arrow.triangle.2.circlepath", "Forgatás"),
+        ("arrow.up.left.and.arrow.down.right", "Skála"),
+        ("square.on.square", "Réteg / Dup"),
+        ("plus.circle", "Hozzáadás"),
+        ("scissors", "Vágás / Trim"),
+        ("crop", "Kivágás"),
+        ("number.square", "Numpad"),
+        ("eye.slash", "Zen"),
+        ("hand.raised.slash.fill", "Ujj-zár"),
+        ("rotate.3d", "MMB / Orbit"),
+        ("sidebar.left", "ExpressKeys"),
+        ("command", "Parancs")
+    ]
+}
+
+struct CustomPieSlice: Identifiable, Codable, Equatable {
+    var id: String
+    var title: String
+    var icon: String
+    var tintName: String
+    var action: PieSliceAction
+
+    var color: Color {
+        (PieTintPreset(rawValue: tintName) ?? .cyan).color
+    }
+}
+
+final class PieMenuStore: ObservableObject {
+    private static let storageKey = "customPieMenus_v1"
+
+    @Published var overrides: [String: [CustomPieSlice]] = [:]
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([String: [CustomPieSlice]].self, from: data) {
+            overrides = decoded
+        }
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(overrides) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    func slices(forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) -> [CustomPieSlice] {
+        let scope = ExpressKeyStore.scopeKey(profileId: profileId, blenderMode: blenderMode)
+        if let custom = overrides[scope], custom.count == 8 {
+            return custom
+        }
+        return Self.defaultSlices(forProfileId: profileId, blenderMode: blenderMode)
+    }
+
+    func setSlices(_ slices: [CustomPieSlice], forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) {
+        let scope = ExpressKeyStore.scopeKey(profileId: profileId, blenderMode: blenderMode)
+        overrides[scope] = Array(slices.prefix(8))
+        persist()
+    }
+
+    func resetToDefaults(forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) {
+        let scope = ExpressKeyStore.scopeKey(profileId: profileId, blenderMode: blenderMode)
+        overrides.removeValue(forKey: scope)
+        persist()
+    }
+
+    func removeSlices(forProfileId profileId: String) {
+        let prefix = profileId
+        overrides = overrides.filter { key, _ in
+            key != prefix && !key.hasPrefix(prefix + ":")
+        }
+        persist()
+    }
+
+    static func defaultSlices(forProfileId profileId: String, blenderMode: BlenderWorkspaceMode) -> [CustomPieSlice] {
+        let undo = CustomPieSlice(id: "s0", title: "Undo", icon: "arrow.uturn.backward", tintName: "cyan", action: .builtIn(.undo))
+        let redo = CustomPieSlice(id: "s1", title: "Redo", icon: "arrow.uturn.forward", tintName: "cyan", action: .builtIn(.redo))
+        let numpad = CustomPieSlice(id: "s6", title: "Numpad", icon: "number.square", tintName: "purple", action: .builtIn(.toggleNumpad))
+        let zen = CustomPieSlice(id: "s7", title: "Zen", icon: "eye.slash", tintName: "pink", action: .builtIn(.toggleZen))
+
+        guard let profile = AppProfile(rawValue: profileId) else {
+            return [
+                undo,
+                redo,
+                CustomPieSlice(id: "s2", title: "Radír", icon: "eraser.fill", tintName: "pink", action: .builtIn(.toggleEraser)),
+                CustomPieSlice(id: "s3", title: "Ujj-zár", icon: "hand.raised.slash.fill", tintName: "orange", action: .builtIn(.toggleFingerLock)),
+                CustomPieSlice(id: "s4", title: "Kivágás", icon: "crop", tintName: "green", action: .builtIn(.openCrop)),
+                CustomPieSlice(id: "s5", title: "Gombok", icon: "sidebar.left", tintName: "yellow", action: .builtIn(.toggleQuickKeys)),
+                numpad,
+                zen
+            ]
+        }
+
+        switch profile {
+        case .blender:
+            switch blenderMode {
+            case .sculpt:
+                return [
+                    undo, redo,
+                    CustomPieSlice(id: "s2", title: "Méret", icon: "circle.dashed", tintName: "orange", action: .modalAdjust(vks: [0x46])),
+                    CustomPieSlice(id: "s3", title: "Erő", icon: "dial.medium", tintName: "orange", action: .modalAdjust(vks: [0x10, 0x46])),
+                    CustomPieSlice(id: "s4", title: "Grab", icon: "hand.draw", tintName: "green", action: .keyCombo(vks: [0x47])),
+                    CustomPieSlice(id: "s5", title: "Smooth", icon: "wand.and.stars", tintName: "green", action: .keyCombo(vks: [0x53])),
+                    numpad, zen
+                ]
+            case .object:
+                return [
+                    undo, redo,
+                    CustomPieSlice(id: "s2", title: "Grab", icon: "hand.draw", tintName: "orange", action: .keyCombo(vks: [0x47])),
+                    CustomPieSlice(id: "s3", title: "Rot", icon: "arrow.triangle.2.circlepath", tintName: "orange", action: .keyCombo(vks: [0x52])),
+                    CustomPieSlice(id: "s4", title: "Scale", icon: "arrow.up.left.and.arrow.down.right", tintName: "green", action: .keyCombo(vks: [0x53])),
+                    CustomPieSlice(id: "s5", title: "Add", icon: "plus.circle", tintName: "green", action: .keyCombo(vks: [0x10, 0x41])),
+                    numpad, zen
+                ]
+            case .edit:
+                return [
+                    undo, redo,
+                    CustomPieSlice(id: "s2", title: "Extr", icon: "square.on.square", tintName: "orange", action: .keyCombo(vks: [0x45])),
+                    CustomPieSlice(id: "s3", title: "Inset", icon: "crop", tintName: "orange", action: .keyCombo(vks: [0x49])),
+                    CustomPieSlice(id: "s4", title: "Bevel", icon: "wand.and.stars", tintName: "green", action: .keyCombo(vks: [0x11, 0x42])),
+                    CustomPieSlice(id: "s5", title: "Loop", icon: "scissors", tintName: "green", action: .keyCombo(vks: [0x11, 0x52])),
+                    numpad, zen
+                ]
+            case .grease:
+                return [
+                    undo, redo,
+                    CustomPieSlice(id: "s2", title: "Méret", icon: "circle.dashed", tintName: "orange", action: .modalAdjust(vks: [0x46])),
+                    CustomPieSlice(id: "s3", title: "Erő", icon: "dial.medium", tintName: "orange", action: .modalAdjust(vks: [0x10, 0x46])),
+                    CustomPieSlice(id: "s4", title: "Grab", icon: "hand.draw", tintName: "green", action: .keyCombo(vks: [0x47])),
+                    CustomPieSlice(id: "s5", title: "Play", icon: "command", tintName: "green", action: .keyCombo(vks: [0x20])),
+                    numpad, zen
+                ]
+            }
+        case .krita:
+            return [
+                undo, redo,
+                CustomPieSlice(id: "s2", title: "Ecset", icon: "paintbrush.pointed", tintName: "orange", action: .keyCombo(vks: [0x42])),
+                CustomPieSlice(id: "s3", title: "Radír", icon: "eraser.fill", tintName: "pink", action: .keyCombo(vks: [0x45])),
+                CustomPieSlice(id: "s4", title: "Kisebb", icon: "circle.dashed", tintName: "green", action: .keyCombo(vks: [0xDB])),
+                CustomPieSlice(id: "s5", title: "Nagyobb", icon: "circle.dashed", tintName: "green", action: .keyCombo(vks: [0xDD])),
+                CustomPieSlice(id: "s6", title: "Tükör", icon: "arrow.triangle.2.circlepath", tintName: "purple", action: .keyCombo(vks: [0x4D])),
+                zen
+            ]
+        case .photoshop:
+            return [
+                undo, redo,
+                CustomPieSlice(id: "s2", title: "Ecset", icon: "paintbrush.pointed", tintName: "orange", action: .keyCombo(vks: [0x42])),
+                CustomPieSlice(id: "s3", title: "Radír", icon: "eraser.fill", tintName: "pink", action: .keyCombo(vks: [0x45])),
+                CustomPieSlice(id: "s4", title: "Kisebb", icon: "circle.dashed", tintName: "green", action: .keyCombo(vks: [0xDB])),
+                CustomPieSlice(id: "s5", title: "Nagyobb", icon: "circle.dashed", tintName: "green", action: .keyCombo(vks: [0xDD])),
+                CustomPieSlice(id: "s6", title: "Lasszó", icon: "scissors", tintName: "purple", action: .keyCombo(vks: [0x4C])),
+                zen
+            ]
+        case .zbrush:
+            return [
+                undo, redo,
+                CustomPieSlice(id: "s2", title: "Méret", icon: "circle.dashed", tintName: "orange", action: .keyCombo(vks: [0x53])),
+                CustomPieSlice(id: "s3", title: "Ecset", icon: "paintbrush.pointed", tintName: "orange", action: .keyCombo(vks: [0x42])),
+                CustomPieSlice(id: "s4", title: "Frame", icon: "crop", tintName: "green", action: .keyCombo(vks: [0x46])),
+                CustomPieSlice(id: "s5", title: "Sym", icon: "arrow.triangle.2.circlepath", tintName: "green", action: .keyCombo(vks: [0x58])),
+                CustomPieSlice(id: "s6", title: "PolyF", icon: "square.on.square", tintName: "purple", action: .keyCombo(vks: [0x10, 0x46])),
+                zen
+            ]
+        case .cad:
+            return [
+                undo, redo,
+                CustomPieSlice(id: "s2", title: "Line", icon: "command", tintName: "orange", action: .keyCombo(vks: [0x4C])),
+                CustomPieSlice(id: "s3", title: "Move", icon: "hand.draw", tintName: "orange", action: .keyCombo(vks: [0x4D])),
+                CustomPieSlice(id: "s4", title: "Rot", icon: "arrow.triangle.2.circlepath", tintName: "green", action: .keyCombo(vks: [0x52])),
+                CustomPieSlice(id: "s5", title: "Trim", icon: "scissors", tintName: "green", action: .keyCombo(vks: [0x54])),
+                numpad,
+                zen
             ]
         }
     }
@@ -677,6 +1022,16 @@ enum MacroKeyCatalog {
         vks.append(keyVk)
         return vks
     }
+
+    static func splitCombo(_ vks: [Int]) -> (ctrl: Bool, shift: Bool, alt: Bool, win: Bool, keyVk: Int) {
+        let ctrl = vks.contains(0x11)
+        let shift = vks.contains(0x10)
+        let alt = vks.contains(0x12)
+        let win = vks.contains(0x5B)
+        let modSet: Set<Int> = [0x11, 0x10, 0x12, 0x5B]
+        let nonMod = vks.last(where: { !modSet.contains($0) }) ?? vks.last ?? 0x46
+        return (ctrl, shift, alt, win, nonMod)
+    }
 }
 
 // MARK: - 3-Point Pressure Curve Config
@@ -746,7 +1101,6 @@ struct PressureCurveConfig: Codable, Equatable {
         let dx = max(1e-6, x1 - x0)
         let t = (x - x0) / dx
 
-        // Smoothstep-blended Fritsch-Carlson-like tangent for artifact-free curve
         let m0: Double = seg == 0
             ? (y1 - y0) / dx
             : 0.5 * ((y1 - y0) / dx + (y0 - pts[seg - 1].1) / max(1e-6, x0 - pts[seg - 1].0))

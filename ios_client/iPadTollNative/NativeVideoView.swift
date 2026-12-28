@@ -88,6 +88,8 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private var isAuthenticated = false
     private var authFailed = false
     private var triedTokenAuth = false
+    private var triedPinAuth = false
+    private var pinningRejected = false
     private var reconnectAttempt = 0
 
     private var lastDecodeMs: Double = 0
@@ -209,6 +211,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
             if endpointChanged {
                 self.authFailed = false
+                self.pinningRejected = false
                 self.reconnectAttempt = 0
                 self.shouldReconnect = true
                 if transport == .usb {
@@ -316,6 +319,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         resetDecoderStateOnQueue()
         isAuthenticated = true
         authFailed = false
+        pinningRejected = false
         sendJSONOnQueue(["type": "register", "role": "ipad-video"])
         sendStartStreamOnQueue()
         startPingTimerOnQueue()
@@ -360,6 +364,8 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         self.webSocketTask = task
         self.isAuthenticated = false
         self.triedTokenAuth = false
+        self.triedPinAuth = false
+        self.pinningRejected = false
 
         task.resume()
         listenOnQueue(task: task)
@@ -397,7 +403,24 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         }
     }
 
+    private func failPinningOnQueue() {
+        authFailed = true
+        shouldReconnect = false
+        isAuthenticated = false
+        stopPingTimerOnQueue()
+        teardownSocketOnQueue(flushStop: false)
+        resetDecoderStateOnQueue()
+        DispatchQueue.main.async { [weak self] in
+            self?.onError?("TLS tanúsítvány ujjlenyomat eltérés — olvasd be újra a QR-kódot!")
+            self?.onAuthFailure?("TLS tanúsítvány eltérés")
+        }
+    }
+
     private func scheduleReconnectOnQueue(reason: String) {
+        if pinningRejected {
+            failPinningOnQueue()
+            return
+        }
         stopPingTimerOnQueue()
         teardownSocketOnQueue(flushStop: false)
         resetDecoderStateOnQueue()
@@ -467,6 +490,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 "deviceId": activeDeviceId
             ])
         } else {
+            triedPinAuth = true
             sendJSONOnQueue([
                 "type": "auth",
                 "pin": activePin,
@@ -537,6 +561,10 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             challenge,
             expectedFingerprint: activeFingerprint,
             useTLS: activeUseTLS,
+            onRejected: { [weak self] in
+                guard let self, session === self.urlSession else { return }
+                self.pinningRejected = true
+            },
             completionHandler: completionHandler
         )
     }
@@ -565,19 +593,17 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        if pinningRejected && !authFailed {
+            failPinningOnQueue()
+            return
+        }
         guard session === self.urlSession, task === self.webSocketTask else { return }
         if let err = error as NSError?,
            err.domain == NSURLErrorDomain,
-           (err.code == NSURLErrorCancelled || err.code == NSURLErrorServerCertificateUntrusted) {
-            if activeUseTLS && !authFailed && shouldReconnect {
-                authFailed = true
-                shouldReconnect = false
-                DispatchQueue.main.async { [weak self] in
-                    self?.onError?("TLS tanúsítvány ujjlenyomat eltérés — olvasd be újra a QR-kódot!")
-                    self?.onAuthFailure?("TLS tanúsítvány eltérés")
-                }
-                return
-            }
+           (err.code == NSURLErrorCancelled || err.code == NSURLErrorServerCertificateUntrusted),
+           activeUseTLS, !authFailed, shouldReconnect {
+            failPinningOnQueue()
+            return
         }
         if error != nil {
             scheduleReconnectOnQueue(reason: "Videó hálózati hiba")
@@ -604,7 +630,11 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 }
             case .failure:
                 if task === self.webSocketTask {
-                    self.scheduleReconnectOnQueue(reason: "Videó kapcsolat megszakadt")
+                    if self.pinningRejected {
+                        self.failPinningOnQueue()
+                    } else {
+                        self.scheduleReconnectOnQueue(reason: "Videó kapcsolat megszakadt")
+                    }
                 }
             }
         }
@@ -634,7 +664,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             startPingTimerOnQueue()
 
         case "auth-fail":
-            if triedTokenAuth && !activePin.isEmpty {
+            if triedTokenAuth && !triedPinAuth && !activePin.isEmpty {
                 activeToken = ""
                 sendAuthOnQueue()
                 return
@@ -804,17 +834,35 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 switch nalType {
                 case 32: // VPS
                     let vps = packet.subdata(in: nalStart..<nalEnd)
-                    if hevcVps != vps { hevcVps = vps; paramSetsUpdated = true }
+                    if hevcVps != vps {
+                        hevcVps = vps
+                        hevcSps = nil
+                        hevcPps = nil
+                        formatDescription = nil
+                        awaitingIdr = true
+                        paramSetsUpdated = true
+                    }
                 case 33: // SPS
                     let sps = packet.subdata(in: nalStart..<nalEnd)
-                    if hevcSps != sps { hevcSps = sps; paramSetsUpdated = true }
+                    if hevcSps != sps {
+                        hevcSps = sps
+                        hevcPps = nil
+                        formatDescription = nil
+                        awaitingIdr = true
+                        paramSetsUpdated = true
+                    }
                 case 34: // PPS
                     let pps = packet.subdata(in: nalStart..<nalEnd)
-                    if hevcPps != pps { hevcPps = pps; paramSetsUpdated = true }
+                    if hevcPps != pps {
+                        hevcPps = pps
+                        formatDescription = nil
+                        awaitingIdr = true
+                        paramSetsUpdated = true
+                    }
                 case 35, 39, 40: // AUD / SEI
                     break
                 default:
-                    if nalType == 19 || nalType == 20 || nalType == 21 {
+                    if (16...21).contains(nalType) {
                         isKeyframe = true
                     }
                     vclBuffer.append(packet.subdata(in: (nalStart - 4)..<nalEnd))
@@ -835,6 +883,8 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                     let pps = packet.subdata(in: nalStart..<nalEnd)
                     if h264Pps != pps {
                         h264Pps = pps
+                        formatDescription = nil
+                        awaitingIdr = true
                         paramSetsUpdated = true
                     }
                 case 6, 9: // SEI / AUD
@@ -944,6 +994,8 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         if nalType == 8 {
             if h264Pps != nal {
                 h264Pps = nal
+                formatDescription = nil
+                awaitingIdr = true
                 rebuildH264FormatDescriptionOnQueue()
             }
             return
@@ -1158,6 +1210,10 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> NativeH264View {
         let v = NativeH264View()
         v.setFillsScreen(fillsScreen)
+        if transport == .usb {
+            usbManager.setSessionActive(true)
+            usbManager.attachViews(video: v, overlay: nil)
+        }
         applyProperties(to: v)
         DispatchQueue.main.async {
             onViewReady(v)
@@ -1167,6 +1223,10 @@ struct NativeVideoRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: NativeH264View, context: Context) {
         uiView.setFillsScreen(fillsScreen)
+        if transport == .usb {
+            usbManager.setSessionActive(true)
+            usbManager.attachViews(video: uiView, overlay: nil)
+        }
         applyProperties(to: uiView)
     }
 

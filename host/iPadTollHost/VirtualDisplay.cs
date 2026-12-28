@@ -64,13 +64,20 @@ public static class VirtualDisplay
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int ChangeDisplaySettingsEx(string lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, int dwflags, IntPtr lParam);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ChangeDisplaySettingsEx(string? lpszDeviceName, IntPtr lpDevMode, IntPtr hwnd, int dwflags, IntPtr lParam);
+
     private static readonly object _lock = new();
     private static VirtualCanvasForm? _form;
     private static Form? _marshalForm;
-    private static int _pixelWidth = 2360;
-    private static int _pixelHeight = 1640;
     private static bool _active;
     private static string _status = "Virtuális iPad kijelző kikapcsolva";
+    private static string? _savedDeviceName;
+    private static DEVMODE _savedMode;
+    private static bool _hasSavedMode;
+    private static bool _closingInternally;
+
+    public static event Action? StateChanged;
 
     public static void AttachUiThread()
     {
@@ -134,12 +141,6 @@ public static class VirtualDisplay
         if ((pixelWidth & 1) != 0) pixelWidth--;
         if ((pixelHeight & 1) != 0) pixelHeight--;
 
-        lock (_lock)
-        {
-            _pixelWidth = pixelWidth;
-            _pixelHeight = pixelHeight;
-        }
-
         if (TryActivateRealSecondaryDisplay(pixelWidth, pixelHeight, out string realMsg))
         {
             CloseCanvas();
@@ -149,6 +150,7 @@ public static class VirtualDisplay
                 _status = realMsg;
             }
             NativeInput.RefreshMonitors();
+            StateChanged?.Invoke();
             return realMsg;
         }
 
@@ -162,18 +164,36 @@ public static class VirtualDisplay
             _status = canvasMsg;
         }
         NativeInput.RefreshMonitors();
+        StateChanged?.Invoke();
         return canvasMsg;
     }
 
     public static void Disable()
     {
         CloseCanvas();
+        RestoreSecondaryDisplayMode();
+        bool wasActive;
         lock (_lock)
         {
+            wasActive = _active;
             _active = false;
             _status = "Virtuális iPad kijelző kikapcsolva";
         }
         NativeInput.RefreshMonitors();
+        if (wasActive) StateChanged?.Invoke();
+    }
+
+    internal static void OnCanvasClosedByUser()
+    {
+        if (_closingInternally) return;
+        lock (_lock)
+        {
+            _form = null;
+            _active = false;
+            _status = "Virtuális iPad kijelző kikapcsolva";
+        }
+        NativeInput.RefreshMonitors();
+        StateChanged?.Invoke();
     }
 
     public static bool IsSynthetic(MonitorInfo mon) =>
@@ -188,10 +208,9 @@ public static class VirtualDisplay
             var screens = Screen.AllScreens;
             if (screens.Length < 2) return false;
 
-            Screen? target = screens.FirstOrDefault(s => !s.Primary) ?? screens[^1];
+            Screen target = screens.FirstOrDefault(s => !s.Primary) ?? screens[^1];
             if (!TrySetResolution(target.DeviceName, width, height))
             {
-                // Keep the existing secondary monitor even if the exact iPad mode is unavailable.
                 message = $"Második Windows kijelző kiválasztva ({target.DeviceName}, {target.Bounds.Width}×{target.Bounds.Height}).";
             }
             else
@@ -208,20 +227,58 @@ public static class VirtualDisplay
 
     private static bool TrySetResolution(string deviceName, int width, int height)
     {
-        var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
-        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref mode))
+        var current = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref current))
             return false;
 
-        mode.dmPelsWidth = width;
-        mode.dmPelsHeight = height;
-        mode.dmDisplayFrequency = 60;
-        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        int result = ChangeDisplaySettingsEx(deviceName, ref mode, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
-        if (result != DISP_CHANGE_SUCCESSFUL)
+        if (!_hasSavedMode || !string.Equals(_savedDeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
         {
-            result = ChangeDisplaySettingsEx(deviceName, ref mode, IntPtr.Zero, 0, IntPtr.Zero);
+            _savedDeviceName = deviceName;
+            _savedMode = current;
+            _hasSavedMode = true;
+        }
+
+        DEVMODE next = current;
+        next.dmPelsWidth = width;
+        next.dmPelsHeight = height;
+        next.dmDisplayFrequency = current.dmDisplayFrequency > 0 ? current.dmDisplayFrequency : 60;
+        next.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+        int result = ChangeDisplaySettingsEx(deviceName, ref next, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+        if (result == DISP_CHANGE_SUCCESSFUL)
+        {
+            result = ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+        }
+        else
+        {
+            result = ChangeDisplaySettingsEx(deviceName, ref next, IntPtr.Zero, 0, IntPtr.Zero);
         }
         return result == DISP_CHANGE_SUCCESSFUL;
+    }
+
+    private static void RestoreSecondaryDisplayMode()
+    {
+        if (!_hasSavedMode || string.IsNullOrEmpty(_savedDeviceName)) return;
+        try
+        {
+            DEVMODE orig = _savedMode;
+            orig.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            int res = ChangeDisplaySettingsEx(_savedDeviceName, ref orig, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+            if (res == DISP_CHANGE_SUCCESSFUL)
+            {
+                ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            }
+            else
+            {
+                ChangeDisplaySettingsEx(_savedDeviceName, ref orig, IntPtr.Zero, 0, IntPtr.Zero);
+            }
+        }
+        catch { }
+        finally
+        {
+            _hasSavedMode = false;
+            _savedDeviceName = null;
+        }
     }
 
     private static void ShowCanvas(int width, int height)
@@ -247,8 +304,16 @@ public static class VirtualDisplay
         {
             if (_form != null && !_form.IsDisposed)
             {
-                _form.Close();
-                _form.Dispose();
+                _closingInternally = true;
+                try
+                {
+                    _form.Close();
+                    _form.Dispose();
+                }
+                finally
+                {
+                    _closingInternally = false;
+                }
             }
             _form = null;
         }
@@ -307,6 +372,8 @@ internal sealed class VirtualCanvasForm : Form
             Text = "iPad virtuális kijelző\n\nHúzd ide a Blender vagy a rajzprogram ablakát,\nvagy tedd teljes képernyőre ezen a vásznon.\nA host ezt a felületet küldi az iPadre natív felbontásban."
         };
         Controls.Add(hint);
+
+        FormClosed += (_, _) => VirtualDisplay.OnCanvasClosedByUser();
     }
 
     public void ApplyPixelSize(int width, int height)
@@ -314,7 +381,6 @@ internal sealed class VirtualCanvasForm : Form
         Rectangle work = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
         int winW = Math.Min(width, Math.Max(640, work.Width - 40));
         int winH = Math.Min(height, Math.Max(480, work.Height - 40));
-        // Keep iPad aspect inside the visible window.
         double aspect = width / (double)height;
         if (winW / (double)winH > aspect)
             winW = Math.Max(640, (int)Math.Round(winH * aspect));

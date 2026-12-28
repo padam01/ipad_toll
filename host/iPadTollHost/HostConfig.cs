@@ -69,7 +69,18 @@ public sealed class HostConfig
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            HostLog.Error($"[Config] Hibás config.json, biztonsági mentés készül: {ex.Message}");
+            try
+            {
+                if (File.Exists(_configPath))
+                {
+                    File.Copy(_configPath, _configPath + ".bak", overwrite: true);
+                }
+            }
+            catch { }
+        }
         return new PersistedConfig();
     }
 
@@ -82,7 +93,10 @@ public sealed class HostConfig
             File.WriteAllText(tmp, json, Encoding.UTF8);
             File.Move(tmp, _configPath, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            HostLog.Error($"[Config] Mentési hiba: {ex.Message}");
+        }
     }
 
     private (X509Certificate2 Cert, string Sha256Hex) GetOrCreateTlsCertificate()
@@ -161,26 +175,23 @@ public sealed class HostConfig
         }
     }
 
-    public string GetOrIssueDeviceToken(string? deviceId, string? deviceName)
+    /// <summary>
+    /// Issues and persists a freshly rotated device token when a client pairs with a valid PIN.
+    /// Requires a non-empty deviceId so unidentifiable clients never receive unrevokable tokens.
+    /// </summary>
+    public string IssueFreshDeviceToken(string? deviceId, string? deviceName)
     {
         if (string.IsNullOrWhiteSpace(deviceId))
         {
-            return GenerateToken();
+            return "";
         }
 
         string id = deviceId.Trim();
         string name = string.IsNullOrWhiteSpace(deviceName) ? "iPad" : deviceName.Trim();
+        string token = GenerateToken();
 
         lock (_lock)
         {
-            if (_data.TrustedDevices.TryGetValue(id, out TrustedDevice? existing) && !string.IsNullOrEmpty(existing.Token))
-            {
-                existing.DeviceName = name;
-                SaveLocked();
-                return existing.Token;
-            }
-
-            string token = GenerateToken();
             _data.TrustedDevices[id] = new TrustedDevice
             {
                 DeviceId = id,
@@ -195,24 +206,30 @@ public sealed class HostConfig
 
     public bool ValidateDeviceToken(string? deviceId, string? token)
     {
-        if (string.IsNullOrWhiteSpace(token)) return false;
+        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(token))
+            return false;
 
         lock (_lock)
         {
-            if (!string.IsNullOrWhiteSpace(deviceId) &&
-                _data.TrustedDevices.TryGetValue(deviceId.Trim(), out TrustedDevice? dev))
+            if (_data.TrustedDevices.TryGetValue(deviceId.Trim(), out TrustedDevice? dev))
             {
                 return FixedTimeEquals(token.Trim(), dev.Token);
             }
-
-            foreach (TrustedDevice entry in _data.TrustedDevices.Values)
-            {
-                if (FixedTimeEquals(token.Trim(), entry.Token))
-                {
-                    return true;
-                }
-            }
             return false;
+        }
+    }
+
+    public int RevokeAllTrustedDevices()
+    {
+        lock (_lock)
+        {
+            int count = _data.TrustedDevices.Count;
+            if (count > 0)
+            {
+                _data.TrustedDevices.Clear();
+                SaveLocked();
+            }
+            return count;
         }
     }
 

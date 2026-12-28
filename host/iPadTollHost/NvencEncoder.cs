@@ -7,21 +7,26 @@ internal interface IFrameEncoder : IDisposable
     string EncoderName { get; }
     bool IsHevc { get; }
     bool IsHardware { get; }
+    bool IsPriming { get; }
     byte[]? EncodeFrame(byte[] nv12Data, long sampleTimeHns, long durationHns, ulong capTimestampMs, out bool isKeyframe);
     void ForceKeyframe();
-    void SetBitrate(uint bps);
+    bool SetBitrate(uint bps);
 }
 
 /// <summary>
-/// Direct NVENC H.264 encoder. The Media Foundation NVIDIA encoder fails to activate
-/// on this driver, and the Intel HEVC path cannot hold the old frame rate.
+/// Direct NVENC H.264 encoder with CUDA LUID adapter matching and live nvEncReconfigureEncoder ABR.
 /// </summary>
 internal sealed unsafe class NvencH264Encoder : IFrameEncoder
 {
     private const uint NVENCAPI_VERSION = 13u | (1u << 24);
+    private const uint NVENCAPI_VERSION_12_2 = 12u | (2u << 24);
+    private const uint NVENCAPI_VERSION_12_0 = 12u | (0u << 24);
     private const int NV_ENC_SUCCESS = 0;
+    private const int NV_ENC_ERR_INVALID_VERSION = 15;
     private const uint FORCE_IDR = 0x2;
 
+    private readonly object _encLock = new();
+    private uint _apiVersion = NVENCAPI_VERSION;
     private IntPtr _encoder;
     private IntPtr _input;
     private IntPtr _bitstream;
@@ -37,6 +42,9 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
     private byte[]? _cachedSps;
     private byte[]? _cachedPps;
 
+    private EncConfigSeq _baseConfig;
+    private InitParams _baseInit;
+
     private BufFn? _lockIn;
     private PtrFn? _unlockIn;
     private BufFn? _encode;
@@ -44,124 +52,193 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
     private PtrFn? _unlockBs;
     private PtrFn? _destroyIn;
     private PtrFn? _destroyBs;
+    private BufFn? _reconfigure;
     private DestroyEnc? _destroy;
     private int _pitch;
 
     public string EncoderName => "NVIDIA NVENC H.264";
     public bool IsHevc => false;
     public bool IsHardware => true;
+    public bool IsPriming => false;
 
-    public static NvencH264Encoder? TryCreate(int width, int height, int fps, int mbps)
+    public static NvencH264Encoder? TryCreate(int width, int height, int fps, int mbps, long targetAdapterLuid = 0)
     {
         var enc = new NvencH264Encoder();
-        if (enc.Initialize(width, height, fps, mbps)) return enc;
+        if (enc.Initialize(width, height, fps, mbps, targetAdapterLuid)) return enc;
         enc.Dispose();
         return null;
     }
 
     public void ForceKeyframe() => _forceKeyframe = true;
 
-    public void SetBitrate(uint bps)
+    public bool SetBitrate(uint bps)
     {
-        // Bitrate is applied at session start. Live ABR reconfigure is unnecessary
-        // for the NVENC ultra-low-latency path and would stall the stream.
-        _bitrate = bps;
+        lock (_encLock)
+        {
+            if (_encoder == IntPtr.Zero || _reconfigure == null) return false;
+            bps = Math.Max(1_000_000u, bps);
+            try
+            {
+                EncConfigSeq cfg = _baseConfig;
+                cfg.rcParams.averageBitRate = bps;
+                cfg.rcParams.maxBitRate = bps;
+                cfg.rcParams.vbvBufferSize = Math.Max(bps / (uint)_fps, 1);
+                cfg.rcParams.vbvInitialDelay = cfg.rcParams.vbvBufferSize;
+
+                InitParams init = _baseInit;
+                init.encodeConfig = (IntPtr)(&cfg);
+
+                ReconfigureParams reconf = default;
+                reconf.version = StructVer(1);
+                reconf.reInitEncodeParams = init;
+                reconf.flags = 0x3; // resetEncoder (bit 0) | forceIDR (bit 1)
+
+                int st = _reconfigure(_encoder, (IntPtr)(&reconf));
+                if (st == NV_ENC_SUCCESS)
+                {
+                    _baseConfig = cfg;
+                    _bitrate = bps;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 
     public byte[]? EncodeFrame(byte[] nv12Data, long sampleTimeHns, long durationHns, ulong capTimestampMs, out bool isKeyframe)
     {
         isKeyframe = false;
-        if (_encoder == IntPtr.Zero || _lockIn == null || _encode == null || _lockBs == null) return null;
-        if (nv12Data.Length < _width * _height * 3 / 2) return null;
-
-        LockInParams lin = default;
-        lin.version = StructVer(1);
-        lin.inputBuffer = _input;
-        if (_lockIn(_encoder, (IntPtr)(&lin)) != NV_ENC_SUCCESS || lin.bufferDataPtr == IntPtr.Zero)
-            return null;
-
-        try
+        lock (_encLock)
         {
-            int pitch = (int)lin.pitch;
-            _pitch = pitch;
-            fixed (byte* src = nv12Data)
+            if (_encoder == IntPtr.Zero || _lockIn == null || _encode == null || _lockBs == null) return null;
+            if (nv12Data.Length < _width * _height * 3 / 2) return null;
+
+            LockInParams lin = default;
+            lin.version = StructVer(1);
+            lin.inputBuffer = _input;
+            if (_lockIn(_encoder, (IntPtr)(&lin)) != NV_ENC_SUCCESS || lin.bufferDataPtr == IntPtr.Zero)
+                return null;
+
+            try
             {
-                byte* dst = (byte*)lin.bufferDataPtr;
-                for (int y = 0; y < _height; y++)
-                    Buffer.MemoryCopy(src + y * _width, dst + y * pitch, pitch, _width);
-                byte* srcUv = src + _width * _height;
-                byte* dstUv = dst + pitch * _height;
-                int uvRows = _height / 2;
-                for (int y = 0; y < uvRows; y++)
-                    Buffer.MemoryCopy(srcUv + y * _width, dstUv + y * pitch, pitch, _width);
+                int pitch = (int)lin.pitch;
+                _pitch = pitch;
+                fixed (byte* src = nv12Data)
+                {
+                    byte* dst = (byte*)lin.bufferDataPtr;
+                    for (int y = 0; y < _height; y++)
+                        Buffer.MemoryCopy(src + y * _width, dst + y * pitch, pitch, _width);
+                    byte* srcUv = src + _width * _height;
+                    byte* dstUv = dst + pitch * _height;
+                    int uvRows = _height / 2;
+                    for (int y = 0; y < uvRows; y++)
+                        Buffer.MemoryCopy(srcUv + y * _width, dstUv + y * pitch, pitch, _width);
+                }
             }
-        }
-        finally
-        {
-            _unlockIn?.Invoke(_encoder, _input);
-        }
+            finally
+            {
+                _unlockIn?.Invoke(_encoder, _input);
+            }
 
-        PicParams pic = default;
-        pic.version = StructVer(7, true);
-        pic.inputWidth = (uint)_width;
-        pic.inputHeight = (uint)_height;
-        pic.inputPitch = (uint)(_pitch > 0 ? _pitch : _width);
-        pic.inputBuffer = _input;
-        pic.outputBitstream = _bitstream;
-        pic.bufferFmt = 1;
-        pic.pictureStruct = 1;
-        pic.frameIdx = _frameIdx++;
-        pic.inputTimeStamp = (ulong)sampleTimeHns;
-        pic.inputDuration = (ulong)durationHns;
-        if (_forceKeyframe)
-        {
-            pic.encodePicFlags = FORCE_IDR;
-            _forceKeyframe = false;
-        }
+            PicParams pic = default;
+            pic.version = StructVer(7, true);
+            pic.inputWidth = (uint)_width;
+            pic.inputHeight = (uint)_height;
+            pic.inputPitch = (uint)(_pitch > 0 ? _pitch : _width);
+            pic.inputBuffer = _input;
+            pic.outputBitstream = _bitstream;
+            pic.bufferFmt = 1;
+            pic.pictureStruct = 1;
+            pic.frameIdx = _frameIdx++;
+            pic.inputTimeStamp = (ulong)sampleTimeHns;
+            pic.inputDuration = (ulong)durationHns;
+            if (_forceKeyframe)
+            {
+                pic.encodePicFlags = FORCE_IDR;
+                _forceKeyframe = false;
+            }
 
-        if (_encode(_encoder, (IntPtr)(&pic)) != NV_ENC_SUCCESS) return null;
+            if (_encode(_encoder, (IntPtr)(&pic)) != NV_ENC_SUCCESS) return null;
 
-        LockBsParams lbs = default;
-        lbs.version = StructVer(2, true);
-        lbs.outputBitstream = _bitstream;
-        if (_lockBs(_encoder, (IntPtr)(&lbs)) != NV_ENC_SUCCESS || lbs.bitstreamBufferPtr == IntPtr.Zero)
-            return null;
+            LockBsParams lbs = default;
+            lbs.version = StructVer(2, true);
+            lbs.outputBitstream = _bitstream;
+            if (_lockBs(_encoder, (IntPtr)(&lbs)) != NV_ENC_SUCCESS || lbs.bitstreamBufferPtr == IntPtr.Zero)
+                return null;
 
-        try
-        {
-            var annexB = new ReadOnlySpan<byte>((void*)lbs.bitstreamBufferPtr, (int)lbs.bitstreamSizeInBytes);
-            return BuildPacket(annexB, capTimestampMs, out isKeyframe);
-        }
-        finally
-        {
-            _unlockBs?.Invoke(_encoder, _bitstream);
+            try
+            {
+                var annexB = new ReadOnlySpan<byte>((void*)lbs.bitstreamBufferPtr, (int)lbs.bitstreamSizeInBytes);
+                return BuildPacket(annexB, capTimestampMs, out isKeyframe);
+            }
+            finally
+            {
+                _unlockBs?.Invoke(_encoder, _bitstream);
+            }
         }
     }
 
     public void Dispose()
     {
-        if (_encoder != IntPtr.Zero)
+        lock (_encLock)
         {
-            try { if (_input != IntPtr.Zero) _destroyIn?.Invoke(_encoder, _input); } catch { }
-            try { if (_bitstream != IntPtr.Zero) _destroyBs?.Invoke(_encoder, _bitstream); } catch { }
-            try { _destroy?.Invoke(_encoder); } catch { }
-        }
-        _encoder = IntPtr.Zero;
-        _input = IntPtr.Zero;
-        _bitstream = IntPtr.Zero;
-        if (_cudaCtx != IntPtr.Zero)
-        {
-            try { cuDevicePrimaryCtxRelease(_cudaDevice); } catch { }
-            _cudaCtx = IntPtr.Zero;
-        }
-        if (_functionList != IntPtr.Zero)
-        {
-            Marshal.FreeHGlobal(_functionList);
-            _functionList = IntPtr.Zero;
+            if (_encoder != IntPtr.Zero)
+            {
+                try { if (_input != IntPtr.Zero) _destroyIn?.Invoke(_encoder, _input); } catch { }
+                try { if (_bitstream != IntPtr.Zero) _destroyBs?.Invoke(_encoder, _bitstream); } catch { }
+                try { _destroy?.Invoke(_encoder); } catch { }
+            }
+            _encoder = IntPtr.Zero;
+            _input = IntPtr.Zero;
+            _bitstream = IntPtr.Zero;
+            if (_cudaCtx != IntPtr.Zero)
+            {
+                try { cuDevicePrimaryCtxRelease(_cudaDevice); } catch { }
+                _cudaCtx = IntPtr.Zero;
+            }
+            if (_functionList != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_functionList);
+                _functionList = IntPtr.Zero;
+            }
         }
     }
 
-    private bool Initialize(int width, int height, int fps, int mbps)
+    private bool SelectCudaDevice(long targetAdapterLuid)
+    {
+        if (cuDeviceGetCount(out int count) != 0 || count <= 0)
+            return cuDeviceGet(out _cudaDevice, 0) == 0;
+
+        if (targetAdapterLuid != 0)
+        {
+            byte[] luidBytes = new byte[8];
+            for (int i = 0; i < count; i++)
+            {
+                if (cuDeviceGet(out int dev, i) != 0) continue;
+                try
+                {
+                    if (cuDeviceGetLuid(luidBytes, out _, dev) == 0)
+                    {
+                        long devLuid = BitConverter.ToInt64(luidBytes, 0);
+                        if (devLuid == targetAdapterLuid)
+                        {
+                            _cudaDevice = dev;
+                            return true;
+                        }
+                    }
+                }
+                catch { break; }
+            }
+        }
+
+        return cuDeviceGet(out _cudaDevice, 0) == 0;
+    }
+
+    private bool Initialize(int width, int height, int fps, int mbps, long targetAdapterLuid)
     {
         try
         {
@@ -171,17 +248,36 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
             _bitrate = (uint)Math.Max(1, mbps) * 1_000_000u;
 
             if (cuInit(0) != 0) return false;
-            if (cuDeviceGet(out _cudaDevice, 0) != 0) return false;
+            if (!SelectCudaDevice(targetAdapterLuid)) return false;
             if (cuDevicePrimaryCtxRetain(out _cudaCtx, _cudaDevice) != 0 || _cudaCtx == IntPtr.Zero) return false;
             if (cuCtxSetCurrent(_cudaCtx) != 0) return false;
 
             int listSize = 8 + 43 * 8 + 275 * 8;
             _functionList = Marshal.AllocHGlobal(listSize);
             for (int i = 0; i < listSize; i++) Marshal.WriteByte(_functionList, i, 0);
-            Marshal.WriteInt32(_functionList, 0, unchecked((int)StructVer(2)));
-            if (NvEncodeAPICreateInstance(_functionList) != NV_ENC_SUCCESS) return false;
 
-            var openEx = Del<OpenEx>(29);
+            foreach (uint candidateVer in new[] { NVENCAPI_VERSION, NVENCAPI_VERSION_12_2, NVENCAPI_VERSION_12_0 })
+            {
+                _apiVersion = candidateVer;
+                for (int i = 0; i < listSize; i++) Marshal.WriteByte(_functionList, i, 0);
+                Marshal.WriteInt32(_functionList, 0, unchecked((int)StructVer(2)));
+                int instHr = NvEncodeAPICreateInstance(_functionList);
+                if (instHr != NV_ENC_SUCCESS) continue;
+
+                var openEx = Del<OpenEx>(29);
+                OpenParams open = default;
+                open.version = StructVer(1);
+                open.deviceType = 1;
+                open.device = _cudaCtx;
+                open.apiVersion = _apiVersion;
+                int openHr = openEx((IntPtr)(&open), out _encoder);
+                if (openHr == NV_ENC_SUCCESS && _encoder != IntPtr.Zero) break;
+                _encoder = IntPtr.Zero;
+                if (openHr != NV_ENC_ERR_INVALID_VERSION) break;
+            }
+
+            if (_encoder == IntPtr.Zero) return false;
+
             var initEnc = Del<InitEnc>(11);
             var presetEx = Del<PresetEx>(39);
             var createIn = Del<BufFn>(12);
@@ -194,14 +290,7 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
             _lockIn = Del<BufFn>(19);
             _unlockIn = Del<PtrFn>(20);
             _destroy = Del<DestroyEnc>(27);
-
-            OpenParams open = default;
-            open.version = StructVer(1);
-            open.deviceType = 1;
-            open.device = _cudaCtx;
-            open.apiVersion = NVENCAPI_VERSION;
-            if (openEx((IntPtr)(&open), out _encoder) != NV_ENC_SUCCESS || _encoder == IntPtr.Zero)
-                return false;
+            _reconfigure = Del<BufFn>(32);
 
             if (sizeof(RcParams) != 128 || sizeof(EncConfigSeq) != 3592 || sizeof(PresetConfig) != 5136)
             {
@@ -227,6 +316,9 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
             preset.presetCfg.h264Flags |= 1u << 12; // repeatSPSPPS
             preset.presetCfg.h264IdrPeriod = (uint)_fps;
 
+            _baseConfig = preset.presetCfg;
+
+            EncConfigSeq localCfg = _baseConfig;
             InitParams init = default;
             init.version = StructVer(7, true);
             init.encodeGUID = CodecH264;
@@ -239,8 +331,11 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
             init.frameRateDen = 1;
             init.enablePTD = 1;
             init.tuningInfo = 3;
-            init.encodeConfig = (IntPtr)(&preset.presetCfg);
+            init.encodeConfig = (IntPtr)(&localCfg);
             if (initEnc(_encoder, (IntPtr)(&init)) != NV_ENC_SUCCESS) return false;
+
+            _baseInit = init;
+            _baseInit.encodeConfig = IntPtr.Zero;
 
             CreateInParams cin = default;
             cin.version = StructVer(2);
@@ -282,23 +377,25 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
         var nals = SplitAnnexB(annexB);
         if (nals.Count == 0) return null;
 
-        bool hasParamSets = false;
+        bool sawSps = false;
+        bool sawPps = false;
         foreach (byte[] nal in nals)
         {
             if (nal.Length == 0) continue;
             int nalType = nal[0] & 0x1F;
-            if (nalType == 7) { _cachedSps = nal; hasParamSets = true; }
-            else if (nalType == 8) { _cachedPps = nal; hasParamSets = true; }
+            if (nalType == 7) { _cachedSps = nal; sawSps = true; }
+            else if (nalType == 8) { _cachedPps = nal; sawPps = true; }
             else if (nalType == 5) isKeyframe = true;
         }
 
         var finalNals = new List<byte[]>(nals.Count + 2);
-        if (isKeyframe && !hasParamSets)
+        if (isKeyframe)
         {
-            if (_cachedSps != null) { finalNals.Add(_cachedSps); hasParamSets = true; }
-            if (_cachedPps != null) { finalNals.Add(_cachedPps); hasParamSets = true; }
+            if (!sawSps && _cachedSps != null) { finalNals.Add(_cachedSps); sawSps = true; }
+            if (!sawPps && _cachedPps != null) { finalNals.Add(_cachedPps); sawPps = true; }
         }
         finalNals.AddRange(nals);
+        bool hasParamSets = sawSps || sawPps;
 
         int payloadBytes = 0;
         foreach (byte[] n in finalNals) payloadBytes += 4 + n.Length;
@@ -350,9 +447,9 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
         return -1;
     }
 
-    private static uint StructVer(uint ver, bool high = false)
+    private uint StructVer(uint ver, bool high = false)
     {
-        uint v = NVENCAPI_VERSION | (ver << 16) | (0x7u << 28);
+        uint v = _apiVersion | (ver << 16) | (0x7u << 28);
         if (high) v |= 1u << 31;
         return v;
     }
@@ -367,7 +464,9 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
     private static extern int NvEncodeAPICreateInstance(IntPtr functionList);
 
     [DllImport("nvcuda.dll")] private static extern int cuInit(uint flags);
+    [DllImport("nvcuda.dll")] private static extern int cuDeviceGetCount(out int count);
     [DllImport("nvcuda.dll")] private static extern int cuDeviceGet(out int device, int ordinal);
+    [DllImport("nvcuda.dll")] private static extern int cuDeviceGetLuid([Out] byte[] luid, out uint deviceNodeMask, int device);
     [DllImport("nvcuda.dll")] private static extern int cuDevicePrimaryCtxRetain(out IntPtr ctx, int device);
     [DllImport("nvcuda.dll")] private static extern int cuCtxSetCurrent(IntPtr ctx);
     [DllImport("nvcuda.dll")] private static extern int cuDevicePrimaryCtxRelease(int device);
@@ -481,6 +580,15 @@ internal sealed unsafe class NvencH264Encoder : IFrameEncoder
         public int outputStatsLevel;
         public fixed uint reserved1[284];
         public fixed ulong reserved2[64];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ReconfigureParams
+    {
+        public uint version;
+        public InitParams reInitEncodeParams;
+        public uint flags;
+        public uint reserved2;
     }
 
     [StructLayout(LayoutKind.Sequential)]

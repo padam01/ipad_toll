@@ -74,6 +74,9 @@ internal static unsafe class DxgiCom
 
     // D3D11 constants
     public const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
+    public const uint DXGI_FORMAT_R16G16B16A16_FLOAT = 10;
+    public const uint DXGI_FORMAT_R10G10B10A2_UNORM = 24;
+    public const uint DXGI_FORMAT_R8G8B8A8_UNORM = 28;
     public const uint DXGI_FORMAT_B8G8R8A8_UNORM = 87;
     public const uint D3D11_USAGE_STAGING = 3;
     public const uint D3D11_CPU_ACCESS_READ = 0x20000;
@@ -84,6 +87,21 @@ internal static unsafe class DxgiCom
     public struct RECT
     {
         public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DXGI_ADAPTER_DESC1
+    {
+        public fixed char Description[128];
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public nuint DedicatedVideoMemory;
+        public nuint DedicatedSystemMemory;
+        public nuint SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -276,6 +294,15 @@ internal static unsafe class DxgiCom
         return hr;
     }
 
+    public static int Adapter1_GetDesc1(IntPtr adapter1, out DXGI_ADAPTER_DESC1 desc)
+    {
+        DXGI_ADAPTER_DESC1 local;
+        void** vtbl = *(void***)adapter1;
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)vtbl[10])(adapter1, &local);
+        desc = local;
+        return hr;
+    }
+
     public static int Output_GetDesc(IntPtr output, out DXGI_OUTPUT_DESC desc)
     {
         DXGI_OUTPUT_DESC local;
@@ -324,6 +351,14 @@ internal static unsafe class DxgiCom
         }
     }
 
+    public static void Texture2D_GetDesc(IntPtr tex, out D3D11_TEXTURE2D_DESC desc)
+    {
+        D3D11_TEXTURE2D_DESC local;
+        void** vtbl = *(void***)tex;
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)vtbl[10])(tex, &local);
+        desc = local;
+    }
+
     public static int Context_Map(IntPtr ctx, IntPtr resource, uint subresource, uint mapType, uint mapFlags, out D3D11_MAPPED_SUBRESOURCE mapped)
     {
         D3D11_MAPPED_SUBRESOURCE local;
@@ -355,6 +390,15 @@ internal static unsafe class DxgiCom
         uint local = 0;
         void** vtbl = *(void***)attrs;
         int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint*, int>)vtbl[7])(attrs, &key, &local);
+        val = local;
+        return hr;
+    }
+
+    public static int Attributes_GetGUID(IntPtr attrs, Guid key, out Guid val)
+    {
+        Guid local = Guid.Empty;
+        void** vtbl = *(void***)attrs;
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[10])(attrs, &key, &local);
         val = local;
         return hr;
     }
@@ -422,6 +466,15 @@ internal static unsafe class DxgiCom
         void** vtbl = *(void***)mft;
         int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)vtbl[8])(mft, &local);
         attrs = local;
+        return hr;
+    }
+
+    public static int MFT_GetOutputAvailableType(IntPtr mft, uint streamId, uint typeIndex, out IntPtr mediaType)
+    {
+        IntPtr local = IntPtr.Zero;
+        void** vtbl = *(void***)mft;
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, int>)vtbl[14])(mft, streamId, typeIndex, &local);
+        mediaType = local;
         return hr;
     }
 

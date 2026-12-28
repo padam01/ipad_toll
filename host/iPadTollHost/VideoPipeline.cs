@@ -62,7 +62,6 @@ public sealed class VideoPipeline : IDisposable
 
         if (timer != IntPtr.Zero)
         {
-            // Negative due time is relative, in 100 ns units.
             long due = -remainMs * 10_000L;
             if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
             {
@@ -83,6 +82,7 @@ public sealed class VideoPipeline : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _workerTask;
     private StreamSettings _currentSettings = new();
+    private MonitorInfo? _currentMonitorSnap;
     private int _forceKeyframeFlag;
     private int _droppedFramesWindow;
 
@@ -122,6 +122,12 @@ public sealed class VideoPipeline : IDisposable
 
                 try
                 {
+                    long adapterLuid = 0;
+                    if (DxgiCom.Adapter1_GetDesc1(adapter, out DxgiCom.DXGI_ADAPTER_DESC1 aDesc) == DxgiCom.S_OK)
+                    {
+                        adapterLuid = aDesc.AdapterLuid;
+                    }
+
                     for (uint o = 0; ; o++)
                     {
                         int hrO = DxgiCom.Adapter_EnumOutputs(adapter, o, out IntPtr output);
@@ -142,7 +148,8 @@ public sealed class VideoPipeline : IDisposable
                                     desc.DesktopCoordinates.Top,
                                     desc.DesktopCoordinates.Right,
                                     desc.DesktopCoordinates.Bottom,
-                                    devName));
+                                    devName,
+                                    adapterLuid));
                             }
                         }
                         finally
@@ -197,11 +204,13 @@ public sealed class VideoPipeline : IDisposable
 
     public void Start(StreamSettings settings)
     {
+        MonitorInfo monSnap = NativeInput.GetMonitor(settings.Monitor);
         lock (_lock)
         {
-            // USB connect sends start-stream twice. Restarting the encoder for the
-            // same settings stalls the picture for about a second and drops FPS.
-            if (_cts != null && _workerTask is { IsCompleted: false } && SameSettings(_currentSettings, settings))
+            if (_cts != null &&
+                _workerTask is { IsCompleted: false } &&
+                SameSettings(_currentSettings, settings) &&
+                SameMonitorGeometry(_currentMonitorSnap, monSnap))
             {
                 RequestKeyframe();
                 return;
@@ -209,6 +218,7 @@ public sealed class VideoPipeline : IDisposable
 
             StopLocked();
             _currentSettings = settings;
+            _currentMonitorSnap = monSnap;
             NativeInput.SetCrop(settings.Crop);
             _cts = new CancellationTokenSource();
             CancellationToken ct = _cts.Token;
@@ -228,6 +238,18 @@ public sealed class VideoPipeline : IDisposable
             && string.Equals(current.Preset, next.Preset, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool SameMonitorGeometry(MonitorInfo? a, MonitorInfo? b)
+    {
+        if (a == null || b == null) return false;
+        return a.Left == b.Left
+            && a.Top == b.Top
+            && a.Right == b.Right
+            && a.Bottom == b.Bottom
+            && a.AdapterIndex == b.AdapterIndex
+            && a.OutputIndex == b.OutputIndex
+            && string.Equals(a.DeviceName, b.DeviceName, StringComparison.OrdinalIgnoreCase);
+    }
+
     public void Stop()
     {
         lock (_lock) StopLocked();
@@ -243,6 +265,7 @@ public sealed class VideoPipeline : IDisposable
             _cts = null;
             _workerTask = null;
         }
+        _currentMonitorSnap = null;
         CurrentFps = 0;
         LastEncodeMs = 0;
         LastCapToSendMs = 0;
@@ -255,8 +278,6 @@ public sealed class VideoPipeline : IDisposable
 
     private void RunPipelineLoop(StreamSettings cfg, CancellationToken ct)
     {
-        // Windows default timer granularity is ~15.6 ms, which capped a 60 FPS
-        // target near 45 FPS even when each frame only cost a few milliseconds.
         timeBeginPeriod(1);
         try
         {
@@ -291,14 +312,12 @@ public sealed class VideoPipeline : IDisposable
             return;
         }
 
-        // NVENC H.264 first: the pre-v2 path used h264_nvenc, and the Intel HEVC MFT
-        // cannot hold that frame time. Explicit HEVC stays on Media Foundation.
         bool mfStarted = false;
         try
         {
             mfStarted = DxgiCom.MFStartup(DxgiCom.MF_VERSION, DxgiCom.MFSTARTUP_LITE) == DxgiCom.S_OK;
             using var dup = DxgiDuplicator.TryCreate(mon, cropX, cropY, cropW, cropH);
-            using IFrameEncoder? enc = dup != null ? CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec) : null;
+            using IFrameEncoder? enc = dup != null ? CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec, mon.AdapterLuid) : null;
 
             if (dup != null && enc != null)
             {
@@ -332,7 +351,7 @@ public sealed class VideoPipeline : IDisposable
         // Guaranteed fallback: GDI BitBlt + JPEG (0x02)
         _emitDiagnostic("encoder_fallback", "DXGI/MediaFoundation nem elérhető ezen a kijelzőn — beépített JPEG tartalék mód aktív.");
         HostLog.Info($"[Video] GDI+JPEG tartalék mód indul ({cropW}x{cropH}@{Math.Min(fps, 60)}fps)");
-        RunGdiJpegLoop(mon, cropX, cropY, cropW, cropH, Math.Min(fps, 60), cfg.Preset, cfg.ShowCursor, ct);
+        RunGdiJpegLoop(mon, cfg.Crop, Math.Min(fps, 60), cfg.Preset, cfg.ShowCursor, ct);
     }
 
     private void RunSyntheticDisplayLoop(
@@ -347,7 +366,7 @@ public sealed class VideoPipeline : IDisposable
         try
         {
             mfStarted = DxgiCom.MFStartup(DxgiCom.MF_VERSION, DxgiCom.MFSTARTUP_LITE) == DxgiCom.S_OK;
-            using IFrameEncoder? enc = CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec);
+            using IFrameEncoder? enc = CreateEncoder(cropW, cropH, fps, targetMbps, cfg.Codec, 0);
             if (enc != null)
             {
                 ActiveEncoder = enc.EncoderName;
@@ -370,15 +389,15 @@ public sealed class VideoPipeline : IDisposable
         }
 
         if (ct.IsCancellationRequested) return;
-        RunGdiJpegLoop(mon, cropX, cropY, cropW, cropH, Math.Min(fps, 60), cfg.Preset, cfg.ShowCursor, ct);
+        RunGdiJpegLoop(mon, cfg.Crop, Math.Min(fps, 60), cfg.Preset, cfg.ShowCursor, ct);
     }
 
-    private static IFrameEncoder? CreateEncoder(int width, int height, int fps, int mbps, string codecPref)
+    private static IFrameEncoder? CreateEncoder(int width, int height, int fps, int mbps, string codecPref, long adapterLuid)
     {
         bool hevcOnly = codecPref.Equals("hevc", StringComparison.OrdinalIgnoreCase);
         if (!hevcOnly)
         {
-            var nvenc = NvencH264Encoder.TryCreate(width, height, fps, mbps);
+            var nvenc = NvencH264Encoder.TryCreate(width, height, fps, mbps, adapterLuid);
             if (nvenc != null) return nvenc;
             HostLog.Info("[Video] NVENC nem elerheto, Media Foundation kovetkezik.");
         }
@@ -415,7 +434,6 @@ public sealed class VideoPipeline : IDisposable
             var totalSw = Stopwatch.StartNew();
             if (Interlocked.Exchange(ref _forceKeyframeFlag, 0) != 0) enc.ForceKeyframe();
 
-            // Refresh synthetic bounds if the user moved/resized the canvas.
             MonitorInfo live = VirtualDisplay.CurrentMonitor ?? mon;
             (int liveX, int liveY, int liveW, int liveH) = ComputeEvenCropPixels(live, crop);
             int originX = live.Left + liveX;
@@ -483,7 +501,7 @@ public sealed class VideoPipeline : IDisposable
         var data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
-            DxgiBgraToNv12((byte*)data.Scan0, data.Stride, width, height, nv12);
+            DxgiDuplicator.ConvertBgraToNv12((byte*)data.Scan0, data.Stride, width, height, nv12);
         }
         finally
         {
@@ -491,48 +509,12 @@ public sealed class VideoPipeline : IDisposable
         }
     }
 
-    private static unsafe void DxgiBgraToNv12(byte* bgra, int rowPitch, int width, int height, byte[] nv12)
-    {
-        int uvOffset = width * height;
-        fixed (byte* dst = nv12)
-        {
-            byte* yPlane = dst;
-            byte* uvPlane = dst + uvOffset;
-            for (int y = 0; y < height; y += 2)
-            {
-                byte* row0 = bgra + y * rowPitch;
-                byte* row1 = bgra + (y + 1) * rowPitch;
-                byte* yRow0 = yPlane + y * width;
-                byte* yRow1 = yPlane + (y + 1) * width;
-                byte* uvRow = uvPlane + (y >> 1) * width;
-                for (int x = 0; x < width; x += 2)
-                {
-                    int x4 = x * 4;
-                    int b00 = row0[x4], g00 = row0[x4 + 1], r00 = row0[x4 + 2];
-                    int b01 = row0[x4 + 4], g01 = row0[x4 + 5], r01 = row0[x4 + 6];
-                    int b10 = row1[x4], g10 = row1[x4 + 1], r10 = row1[x4 + 2];
-                    int b11 = row1[x4 + 4], g11 = row1[x4 + 5], r11 = row1[x4 + 6];
-                    yRow0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-                    yRow0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-                    yRow1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-                    yRow1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
-                    int rAvg = (r00 + r01 + r10 + r11) >> 2;
-                    int gAvg = (g00 + g01 + g10 + g11) >> 2;
-                    int bAvg = (b00 + b01 + b10 + b11) >> 2;
-                    uvRow[x] = (byte)Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
-                    uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
-                }
-            }
-        }
-    }
-
-    private static (int X, int Y, int W, int H) ComputeEvenCropPixels(MonitorInfo mon, CropRect crop)
+    public static (int X, int Y, int W, int H) ComputeEvenCropPixels(MonitorInfo mon, CropRect crop)
     {
         int x = Math.Clamp((int)Math.Round(crop.X * mon.Width), 0, Math.Max(0, mon.Width - 64));
         int y = Math.Clamp((int)Math.Round(crop.Y * mon.Height), 0, Math.Max(0, mon.Height - 64));
         int w = Math.Clamp((int)Math.Round(crop.W * mon.Width), 64, mon.Width - x);
         int h = Math.Clamp((int)Math.Round(crop.H * mon.Height), 64, mon.Height - y);
-        // Round down to even dimensions for NV12 / H.264 / HEVC
         w = Math.Max(64, w & ~1);
         h = Math.Max(64, h & ~1);
         if (x + w > mon.Width) x = Math.Max(0, mon.Width - w);
@@ -567,117 +549,119 @@ public sealed class VideoPipeline : IDisposable
 
         try
         {
-        while (!ct.IsCancellationRequested)
-        {
-            if (!_hasViewers())
+            while (!ct.IsCancellationRequested)
             {
-                Thread.Sleep(50);
-                continue;
-            }
-
-            long capStartMs = monotonicClock.ElapsedMilliseconds;
-            var totalSw = Stopwatch.StartNew();
-
-            bool forceKey = Interlocked.Exchange(ref _forceKeyframeFlag, 0) != 0;
-            if (forceKey) enc.ForceKeyframe();
-
-            // After the first desktop frame, poll without waiting. A timed wait inside
-            // AcquireNextFrame was stretching to ~15-20 ms on this machine and pulled
-            // the stream down to the mid-30 FPS range whenever the desktop was idle.
-            int acquireWaitMs = haveDesktopFrame ? 0 : Math.Min(16, frameIntervalMs);
-            DxgiAcquireStatus status = dup.AcquireNv12Frame(nv12Buf, acquireWaitMs, showCursor, mon.Left + cropX, mon.Top + cropY);
-            if (status == DxgiAcquireStatus.AccessLost)
-            {
-                HostLog.Info("[Video] DXGI ACCESS_LOST — újranyitás...");
-                if (!dup.TryReacquire())
+                if (!_hasViewers())
                 {
-                    Thread.Sleep(250);
+                    Thread.Sleep(50);
                     continue;
                 }
-                enc.ForceKeyframe();
-                continue;
-            }
 
-            if (status == DxgiAcquireStatus.Timeout && !forceKey)
-            {
-                // Desktop Duplication reports a timeout when the screen did not change.
-                // Skipping those ticks made the stream fall to a few FPS between strokes.
-                // Re-encode the last captured frame so the cadence stays at the target rate.
-                if (!haveDesktopFrame) continue;
-            }
-            else if (status == DxgiAcquireStatus.Ok)
-            {
-                haveDesktopFrame = true;
-            }
+                long capStartMs = monotonicClock.ElapsedMilliseconds;
+                var totalSw = Stopwatch.StartNew();
 
-            var encSw = Stopwatch.StartNew();
-            byte[]? packet = enc.EncodeFrame(
-                nv12Buf,
-                sampleIndex * frameDurationHns,
-                frameDurationHns,
-                (ulong)capStartMs,
-                out bool isKeyframe);
-            encSw.Stop();
+                bool forceKey = Interlocked.Exchange(ref _forceKeyframeFlag, 0) != 0;
 
-            if (packet != null)
-            {
-                consecutiveEncodeMisses = 0;
-                sampleIndex++;
-                ushort encMs = (ushort)Math.Clamp(encSw.ElapsedMilliseconds, 0, ushort.MaxValue);
-                BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(10, 2), encMs);
-
-                LastEncodeMs = encMs;
-                LastCapToSendMs = (int)totalSw.ElapsedMilliseconds;
-                _broadcastFrame(packet, isKeyframe);
-
-                frameCount++;
-                if (fpsTimer.ElapsedMilliseconds >= 1000)
+                int acquireWaitMs = haveDesktopFrame ? 0 : Math.Min(16, frameIntervalMs);
+                DxgiAcquireStatus status = dup.AcquireNv12Frame(nv12Buf, acquireWaitMs, showCursor, mon.Left + cropX, mon.Top + cropY);
+                if (status == DxgiAcquireStatus.UnsupportedFormat)
                 {
-                    CurrentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
-                    frameCount = 0;
-                    fpsTimer.Restart();
+                    throw new NotSupportedException("Nem támogatott DXGI pixelformátum.");
                 }
-            }
-            else
-            {
-                consecutiveEncodeMisses++;
-                if (consecutiveEncodeMisses >= 45)
+                if (status == DxgiAcquireStatus.AccessLost)
                 {
-                    throw new InvalidOperationException("A MediaFoundation enkóder nem adott ki képkockát.");
-                }
-            }
-
-            // Adaptive bitrate adjustment every 1 second
-            if (abrTimer.ElapsedMilliseconds >= 1000)
-            {
-                int drops = Interlocked.Exchange(ref _droppedFramesWindow, 0);
-                if (drops > 0)
-                {
-                    stableSeconds = 0;
-                    double nextMbps = Math.Max(2.0, currentMbps * 0.8);
-                    if (Math.Abs(nextMbps - currentMbps) >= 0.5)
+                    HostLog.Info("[Video] DXGI ACCESS_LOST — újranyitás...");
+                    if (!dup.TryReacquire())
                     {
-                        currentMbps = nextMbps;
-                        ActiveBitrateMbps = Math.Round(currentMbps, 1);
-                        enc.SetBitrate((uint)(currentMbps * 1_000_000));
+                        if (forceKey) RequestKeyframe();
+                        Thread.Sleep(250);
+                        continue;
+                    }
+                    enc.ForceKeyframe();
+                    continue;
+                }
+
+                if (!haveDesktopFrame)
+                {
+                    if (status != DxgiAcquireStatus.Ok)
+                    {
+                        if (forceKey) RequestKeyframe();
+                        continue;
+                    }
+                    haveDesktopFrame = true;
+                }
+
+                if (forceKey) enc.ForceKeyframe();
+
+                var encSw = Stopwatch.StartNew();
+                byte[]? packet = enc.EncodeFrame(
+                    nv12Buf,
+                    sampleIndex * frameDurationHns,
+                    frameDurationHns,
+                    (ulong)capStartMs,
+                    out bool isKeyframe);
+                encSw.Stop();
+
+                if (packet != null)
+                {
+                    consecutiveEncodeMisses = 0;
+                    sampleIndex++;
+                    ushort encMs = (ushort)Math.Clamp(encSw.ElapsedMilliseconds, 0, ushort.MaxValue);
+                    BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(10, 2), encMs);
+
+                    LastEncodeMs = encMs;
+                    LastCapToSendMs = (int)totalSw.ElapsedMilliseconds;
+                    _broadcastFrame(packet, isKeyframe);
+
+                    frameCount++;
+                    if (fpsTimer.ElapsedMilliseconds >= 1000)
+                    {
+                        CurrentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
+                        frameCount = 0;
+                        fpsTimer.Restart();
                     }
                 }
-                else
+                else if (!enc.IsPriming)
                 {
-                    stableSeconds++;
-                    if (stableSeconds >= 4 && currentMbps < targetMbps)
+                    consecutiveEncodeMisses++;
+                    if (consecutiveEncodeMisses >= 60)
                     {
-                        currentMbps = Math.Min(targetMbps, currentMbps * 1.1 + 0.5);
-                        ActiveBitrateMbps = Math.Round(currentMbps, 1);
-                        enc.SetBitrate((uint)(currentMbps * 1_000_000));
+                        throw new InvalidOperationException("A MediaFoundation enkóder nem adott ki képkockát.");
+                    }
+                }
+
+                if (abrTimer.ElapsedMilliseconds >= 1000)
+                {
+                    int drops = Interlocked.Exchange(ref _droppedFramesWindow, 0);
+                    if (drops > 0)
+                    {
                         stableSeconds = 0;
+                        double nextMbps = Math.Max(2.0, currentMbps * 0.8);
+                        if (Math.Abs(nextMbps - currentMbps) >= 0.5 && enc.SetBitrate((uint)(nextMbps * 1_000_000)))
+                        {
+                            currentMbps = nextMbps;
+                            ActiveBitrateMbps = Math.Round(currentMbps, 1);
+                        }
                     }
+                    else
+                    {
+                        stableSeconds++;
+                        if (stableSeconds >= 4 && currentMbps < targetMbps)
+                        {
+                            double nextMbps = Math.Min(targetMbps, currentMbps * 1.1 + 0.5);
+                            if (enc.SetBitrate((uint)(nextMbps * 1_000_000)))
+                            {
+                                currentMbps = nextMbps;
+                                ActiveBitrateMbps = Math.Round(currentMbps, 1);
+                            }
+                            stableSeconds = 0;
+                        }
+                    }
+                    abrTimer.Restart();
                 }
-                abrTimer.Restart();
-            }
 
-            PaceFrame(totalSw, frameIntervalMs, paceTimer);
-        }
+                PaceFrame(totalSw, frameIntervalMs, paceTimer);
+            }
         }
         finally
         {
@@ -687,7 +671,7 @@ public sealed class VideoPipeline : IDisposable
 
     private void RunGdiJpegLoop(
         MonitorInfo mon,
-        int cropX, int cropY, int cropW, int cropH,
+        CropRect crop,
         int fps,
         string preset,
         bool showCursor,
@@ -712,99 +696,119 @@ public sealed class VideoPipeline : IDisposable
         };
 
         int maxW = preset == "sharp" ? 1920 : 1280;
-        int dstW = cropW > maxW ? maxW : cropW;
-        int dstH = cropW > maxW ? Math.Max(1, (int)Math.Round(cropH * ((double)maxW / cropW))) : cropH;
         int frameDelayMs = Math.Max(12, 1000 / Math.Max(10, fps));
 
         using var encParams = new EncoderParameters(1);
         using var qualityParam = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
         encParams.Param[0] = qualityParam;
 
-        using var srcBmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb);
-        using var dstBmp = dstW != cropW ? new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb) : null;
+        Bitmap? srcBmp = null;
+        Bitmap? dstBmp = null;
+        int cachedCropW = 0, cachedCropH = 0;
         using var ms = new MemoryStream(131072);
 
         var monotonicClock = Stopwatch.StartNew();
         var fpsTimer = Stopwatch.StartNew();
         int frameCount = 0;
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            if (!_hasViewers())
+            while (!ct.IsCancellationRequested)
             {
-                Thread.Sleep(80);
-                continue;
-            }
-
-            long capMs = monotonicClock.ElapsedMilliseconds;
-            var sw = Stopwatch.StartNew();
-
-            try
-            {
-                using (Graphics gSrc = Graphics.FromImage(srcBmp))
+                if (!_hasViewers())
                 {
-                    IntPtr hdcDest = IntPtr.Zero;
-                    IntPtr hdcSrc = IntPtr.Zero;
-                    try
+                    Thread.Sleep(80);
+                    continue;
+                }
+
+                long capMs = monotonicClock.ElapsedMilliseconds;
+                var sw = Stopwatch.StartNew();
+
+                try
+                {
+                    MonitorInfo live = VirtualDisplay.IsSynthetic(mon) ? (VirtualDisplay.CurrentMonitor ?? mon) : mon;
+                    (int cropX, int cropY, int cropW, int cropH) = ComputeEvenCropPixels(live, crop);
+                    int dstW = cropW > maxW ? maxW : cropW;
+                    int dstH = cropW > maxW ? Math.Max(1, (int)Math.Round(cropH * ((double)maxW / cropW))) : cropH;
+
+                    if (srcBmp == null || cachedCropW != cropW || cachedCropH != cropH)
                     {
-                        hdcDest = gSrc.GetHdc();
-                        hdcSrc = GetDC(IntPtr.Zero);
-                        if (hdcDest != IntPtr.Zero && hdcSrc != IntPtr.Zero)
+                        srcBmp?.Dispose();
+                        dstBmp?.Dispose();
+                        srcBmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb);
+                        dstBmp = dstW != cropW ? new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb) : null;
+                        cachedCropW = cropW;
+                        cachedCropH = cropH;
+                    }
+
+                    using (Graphics gSrc = Graphics.FromImage(srcBmp))
+                    {
+                        IntPtr hdcDest = IntPtr.Zero;
+                        IntPtr hdcSrc = IntPtr.Zero;
+                        try
                         {
-                            MonitorInfo live = VirtualDisplay.IsSynthetic(mon) ? (VirtualDisplay.CurrentMonitor ?? mon) : mon;
-                            BitBlt(hdcDest, 0, 0, cropW, cropH, hdcSrc, live.Left + cropX, live.Top + cropY, SRCCOPY_CAPTUREBLT);
-                            if (showCursor) NativeInput.DrawSystemCursor(hdcDest, live.Left + cropX, live.Top + cropY);
+                            hdcDest = gSrc.GetHdc();
+                            hdcSrc = GetDC(IntPtr.Zero);
+                            if (hdcDest != IntPtr.Zero && hdcSrc != IntPtr.Zero)
+                            {
+                                BitBlt(hdcDest, 0, 0, cropW, cropH, hdcSrc, live.Left + cropX, live.Top + cropY, SRCCOPY_CAPTUREBLT);
+                                if (showCursor) NativeInput.DrawSystemCursor(hdcDest, live.Left + cropX, live.Top + cropY);
+                            }
+                        }
+                        finally
+                        {
+                            if (hdcSrc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcSrc);
+                            if (hdcDest != IntPtr.Zero) gSrc.ReleaseHdc(hdcDest);
                         }
                     }
-                    finally
+
+                    var encSw = Stopwatch.StartNew();
+                    ms.SetLength(0);
+                    ms.Write(new byte[11], 0, 11);
+                    if (dstBmp != null)
                     {
-                        if (hdcSrc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcSrc);
-                        if (hdcDest != IntPtr.Zero) gSrc.ReleaseHdc(hdcDest);
+                        using (Graphics gDst = Graphics.FromImage(dstBmp))
+                        {
+                            gDst.CompositingMode = CompositingMode.SourceCopy;
+                            gDst.InterpolationMode = InterpolationMode.Low;
+                            gDst.DrawImage(srcBmp, 0, 0, dstW, dstH);
+                        }
+                        dstBmp.Save(ms, jpegCodec, encParams);
+                    }
+                    else
+                    {
+                        srcBmp.Save(ms, jpegCodec, encParams);
+                    }
+                    encSw.Stop();
+
+                    byte[] packet = ms.ToArray();
+                    packet[0] = 0x02;
+                    BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(1, 8), (ulong)capMs);
+                    ushort encMs = (ushort)Math.Clamp(encSw.ElapsedMilliseconds, 0, ushort.MaxValue);
+                    BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(9, 2), encMs);
+
+                    LastEncodeMs = encMs;
+                    LastCapToSendMs = (int)sw.ElapsedMilliseconds;
+                    _broadcastFrame(packet, true);
+
+                    frameCount++;
+                    if (fpsTimer.ElapsedMilliseconds >= 1000)
+                    {
+                        CurrentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
+                        frameCount = 0;
+                        fpsTimer.Restart();
                     }
                 }
+                catch { }
 
-                var encSw = Stopwatch.StartNew();
-                ms.SetLength(0);
-                // 11-byte v2.0 JPEG header: [0]=0x02, [1..8]=capTimestampMs (uint64 LE), [9..10]=encMs (uint16 LE)
-                ms.Write(new byte[11], 0, 11);
-                if (dstBmp != null)
-                {
-                    using (Graphics gDst = Graphics.FromImage(dstBmp))
-                    {
-                        gDst.CompositingMode = CompositingMode.SourceCopy;
-                        gDst.InterpolationMode = InterpolationMode.Low;
-                        gDst.DrawImage(srcBmp, 0, 0, dstW, dstH);
-                    }
-                    dstBmp.Save(ms, jpegCodec, encParams);
-                }
-                else
-                {
-                    srcBmp.Save(ms, jpegCodec, encParams);
-                }
-                encSw.Stop();
-
-                byte[] packet = ms.ToArray();
-                packet[0] = 0x02;
-                BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(1, 8), (ulong)capMs);
-                ushort encMs = (ushort)Math.Clamp(encSw.ElapsedMilliseconds, 0, ushort.MaxValue);
-                BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(9, 2), encMs);
-
-                LastEncodeMs = encMs;
-                LastCapToSendMs = (int)sw.ElapsedMilliseconds;
-                _broadcastFrame(packet, true);
-
-                frameCount++;
-                if (fpsTimer.ElapsedMilliseconds >= 1000)
-                {
-                    CurrentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
-                    frameCount = 0;
-                    fpsTimer.Restart();
-                }
+                int wait = frameDelayMs - (int)sw.ElapsedMilliseconds;
+                if (wait > 0) Thread.Sleep(wait);
             }
-            catch { }
-
-            int wait = frameDelayMs - (int)sw.ElapsedMilliseconds;
-            if (wait > 0) Thread.Sleep(wait);
+        }
+        finally
+        {
+            srcBmp?.Dispose();
+            dstBmp?.Dispose();
         }
     }
 }
@@ -813,11 +817,14 @@ internal enum DxgiAcquireStatus
 {
     Ok,
     Timeout,
-    AccessLost
+    AccessLost,
+    UnsupportedFormat
 }
 
 internal sealed unsafe class DxgiDuplicator : IDisposable
 {
+    private static readonly Lazy<byte[]> HalfToSrgbLut = new(BuildHalfToSrgbLut);
+
     private readonly MonitorInfo _mon;
     private readonly int _cropX, _cropY, _cropW, _cropH;
 
@@ -825,6 +832,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
     private IntPtr _context;
     private IntPtr _duplication;
     private IntPtr _stagingTex;
+    private uint _stagingFormat;
     private IntPtr _output1;
 
     private DxgiDuplicator(MonitorInfo mon, int cropX, int cropY, int cropW, int cropH)
@@ -864,7 +872,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             if (DxgiCom.QueryInterface(output, DxgiCom.IID_IDXGIOutput1, out _output1) != DxgiCom.S_OK || _output1 == IntPtr.Zero)
                 return false;
 
-            uint* fls = stackalloc uint[] { 0xb000, 0xa100, 0xa000 }; // 11_0, 10_1, 10_0
+            uint* fls = stackalloc uint[] { 0xb000, 0xa100, 0xa000 };
             uint chosenFl = 0;
             IntPtr dev = IntPtr.Zero, ctx = IntPtr.Zero;
             int hrDev = DxgiCom.D3D11CreateDevice(
@@ -884,21 +892,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             _device = dev;
             _context = ctx;
 
-            var desc = new DxgiCom.D3D11_TEXTURE2D_DESC
-            {
-                Width = (uint)_cropW,
-                Height = (uint)_cropH,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = DxgiCom.DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc = new DxgiCom.DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
-                Usage = DxgiCom.D3D11_USAGE_STAGING,
-                BindFlags = 0,
-                CPUAccessFlags = DxgiCom.D3D11_CPU_ACCESS_READ,
-                MiscFlags = 0
-            };
-
-            if (DxgiCom.Device_CreateTexture2D(_device, ref desc, out _stagingTex) != DxgiCom.S_OK || _stagingTex == IntPtr.Zero)
+            if (!EnsureStagingTexture(DxgiCom.DXGI_FORMAT_B8G8R8A8_UNORM))
                 return false;
 
             return TryReacquire();
@@ -914,6 +908,38 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             DxgiCom.SafeRelease(ref factory);
         }
     }
+
+    private bool EnsureStagingTexture(uint dxgiFormat)
+    {
+        if (_stagingTex != IntPtr.Zero && _stagingFormat == dxgiFormat) return true;
+        if (!IsSupportedDxgiFormat(dxgiFormat)) return false;
+
+        DxgiCom.SafeRelease(ref _stagingTex);
+        var desc = new DxgiCom.D3D11_TEXTURE2D_DESC
+        {
+            Width = (uint)_cropW,
+            Height = (uint)_cropH,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = dxgiFormat,
+            SampleDesc = new DxgiCom.DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+            Usage = DxgiCom.D3D11_USAGE_STAGING,
+            BindFlags = 0,
+            CPUAccessFlags = DxgiCom.D3D11_CPU_ACCESS_READ,
+            MiscFlags = 0
+        };
+        if (DxgiCom.Device_CreateTexture2D(_device, ref desc, out _stagingTex) != DxgiCom.S_OK || _stagingTex == IntPtr.Zero)
+            return false;
+
+        _stagingFormat = dxgiFormat;
+        return true;
+    }
+
+    private static bool IsSupportedDxgiFormat(uint fmt) =>
+        fmt is DxgiCom.DXGI_FORMAT_B8G8R8A8_UNORM
+            or DxgiCom.DXGI_FORMAT_R8G8B8A8_UNORM
+            or DxgiCom.DXGI_FORMAT_R10G10B10A2_UNORM
+            or DxgiCom.DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     public bool TryReacquire()
     {
@@ -931,6 +957,7 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
         if (hr == DxgiCom.DXGI_ERROR_ACCESS_LOST) return DxgiAcquireStatus.AccessLost;
         if (hr != DxgiCom.S_OK || resource == IntPtr.Zero) return DxgiAcquireStatus.Timeout;
 
+        bool unsupported = false;
         try
         {
             if (DxgiCom.QueryInterface(resource, DxgiCom.IID_ID3D11Texture2D, out IntPtr desktopTex) == DxgiCom.S_OK &&
@@ -938,16 +965,24 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             {
                 try
                 {
-                    var box = new DxgiCom.D3D11_BOX
+                    DxgiCom.Texture2D_GetDesc(desktopTex, out DxgiCom.D3D11_TEXTURE2D_DESC texDesc);
+                    if (!EnsureStagingTexture(texDesc.Format))
                     {
-                        Left = (uint)_cropX,
-                        Top = (uint)_cropY,
-                        Front = 0,
-                        Right = (uint)(_cropX + _cropW),
-                        Bottom = (uint)(_cropY + _cropH),
-                        Back = 1
-                    };
-                    DxgiCom.Context_CopySubresourceRegion(_context, _stagingTex, 0, 0, 0, 0, desktopTex, 0, ref box);
+                        unsupported = true;
+                    }
+                    else
+                    {
+                        var box = new DxgiCom.D3D11_BOX
+                        {
+                            Left = (uint)_cropX,
+                            Top = (uint)_cropY,
+                            Front = 0,
+                            Right = (uint)(_cropX + _cropW),
+                            Bottom = (uint)(_cropY + _cropH),
+                            Back = 1
+                        };
+                        DxgiCom.Context_CopySubresourceRegion(_context, _stagingTex, 0, 0, 0, 0, desktopTex, 0, ref box);
+                    }
                 }
                 finally
                 {
@@ -961,12 +996,28 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
             DxgiCom.Duplication_ReleaseFrame(_duplication);
         }
 
+        if (unsupported) return DxgiAcquireStatus.UnsupportedFormat;
+
         if (DxgiCom.Context_Map(_context, _stagingTex, 0, DxgiCom.D3D11_MAP_READ, 0, out DxgiCom.D3D11_MAPPED_SUBRESOURCE mapped) != DxgiCom.S_OK)
             return DxgiAcquireStatus.Timeout;
 
         try
         {
-            ConvertBgraToNv12((byte*)mapped.pData, (int)mapped.RowPitch, _cropW, _cropH, nv12Dest);
+            switch (_stagingFormat)
+            {
+                case DxgiCom.DXGI_FORMAT_B8G8R8A8_UNORM:
+                    ConvertBgraToNv12((byte*)mapped.pData, (int)mapped.RowPitch, _cropW, _cropH, nv12Dest);
+                    break;
+                case DxgiCom.DXGI_FORMAT_R8G8B8A8_UNORM:
+                    ConvertRgbaToNv12((byte*)mapped.pData, (int)mapped.RowPitch, _cropW, _cropH, nv12Dest);
+                    break;
+                case DxgiCom.DXGI_FORMAT_R10G10B10A2_UNORM:
+                    ConvertRgb10A2ToNv12((byte*)mapped.pData, (int)mapped.RowPitch, _cropW, _cropH, nv12Dest);
+                    break;
+                case DxgiCom.DXGI_FORMAT_R16G16B16A16_FLOAT:
+                    ConvertRgba16FloatToNv12((byte*)mapped.pData, (int)mapped.RowPitch, _cropW, _cropH, nv12Dest, HalfToSrgbLut.Value);
+                    break;
+            }
             if (showCursor)
             {
                 OverlaySimpleCrosshairIfNeeded(nv12Dest, _cropW, _cropH, originX, originY);
@@ -979,17 +1030,14 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
         }
     }
 
-    private static void ConvertBgraToNv12(byte* bgra, int rowPitch, int width, int height, byte[] nv12)
+    public static void ConvertBgraToNv12(byte* bgra, int rowPitch, int width, int height, byte[] nv12)
     {
         int uvOffset = width * height;
         fixed (byte* dst = nv12)
         {
-            byte* yPlane = dst;
-            byte* uvPlane = dst + uvOffset;
-
             nint bgraAddr = (nint)bgra;
-            nint yAddr = (nint)yPlane;
-            nint uvAddr = (nint)uvPlane;
+            nint yAddr = (nint)dst;
+            nint uvAddr = (nint)(dst + uvOffset);
             int pairs = height / 2;
             Parallel.For(0, pairs, pair =>
             {
@@ -1008,20 +1056,152 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
                     int b10 = row1[x4], g10 = row1[x4 + 1], r10 = row1[x4 + 2];
                     int b11 = row1[x4 + 4], g11 = row1[x4 + 5], r11 = row1[x4 + 6];
 
-                    yRow0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-                    yRow0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-                    yRow1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-                    yRow1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
-
-                    int rAvg = (r00 + r01 + r10 + r11) >> 2;
-                    int gAvg = (g00 + g01 + g10 + g11) >> 2;
-                    int bAvg = (b00 + b01 + b10 + b11) >> 2;
-
-                    uvRow[x] = (byte)Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
-                    uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
+                    WriteNv12Block(yRow0, yRow1, uvRow, x, r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11);
                 }
             });
         }
+    }
+
+    private static void ConvertRgbaToNv12(byte* rgba, int rowPitch, int width, int height, byte[] nv12)
+    {
+        int uvOffset = width * height;
+        fixed (byte* dst = nv12)
+        {
+            nint srcAddr = (nint)rgba;
+            nint yAddr = (nint)dst;
+            nint uvAddr = (nint)(dst + uvOffset);
+            int pairs = height / 2;
+            Parallel.For(0, pairs, pair =>
+            {
+                int y = pair * 2;
+                byte* row0 = (byte*)srcAddr + y * rowPitch;
+                byte* row1 = (byte*)srcAddr + (y + 1) * rowPitch;
+                byte* yRow0 = (byte*)yAddr + y * width;
+                byte* yRow1 = (byte*)yAddr + (y + 1) * width;
+                byte* uvRow = (byte*)uvAddr + pair * width;
+
+                for (int x = 0; x < width; x += 2)
+                {
+                    int x4 = x * 4;
+                    int r00 = row0[x4], g00 = row0[x4 + 1], b00 = row0[x4 + 2];
+                    int r01 = row0[x4 + 4], g01 = row0[x4 + 5], b01 = row0[x4 + 6];
+                    int r10 = row1[x4], g10 = row1[x4 + 1], b10 = row1[x4 + 2];
+                    int r11 = row1[x4 + 4], g11 = row1[x4 + 5], b11 = row1[x4 + 6];
+
+                    WriteNv12Block(yRow0, yRow1, uvRow, x, r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11);
+                }
+            });
+        }
+    }
+
+    private static void ConvertRgb10A2ToNv12(byte* src, int rowPitch, int width, int height, byte[] nv12)
+    {
+        int uvOffset = width * height;
+        fixed (byte* dst = nv12)
+        {
+            nint srcAddr = (nint)src;
+            nint yAddr = (nint)dst;
+            nint uvAddr = (nint)(dst + uvOffset);
+            int pairs = height / 2;
+            Parallel.For(0, pairs, pair =>
+            {
+                int y = pair * 2;
+                uint* row0 = (uint*)((byte*)srcAddr + y * rowPitch);
+                uint* row1 = (uint*)((byte*)srcAddr + (y + 1) * rowPitch);
+                byte* yRow0 = (byte*)yAddr + y * width;
+                byte* yRow1 = (byte*)yAddr + (y + 1) * width;
+                byte* uvRow = (byte*)uvAddr + pair * width;
+
+                for (int x = 0; x < width; x += 2)
+                {
+                    uint p00 = row0[x], p01 = row0[x + 1];
+                    uint p10 = row1[x], p11 = row1[x + 1];
+                    int r00 = (int)((p00 >> 2) & 0xFF), g00 = (int)((p00 >> 12) & 0xFF), b00 = (int)((p00 >> 22) & 0xFF);
+                    int r01 = (int)((p01 >> 2) & 0xFF), g01 = (int)((p01 >> 12) & 0xFF), b01 = (int)((p01 >> 22) & 0xFF);
+                    int r10 = (int)((p10 >> 2) & 0xFF), g10 = (int)((p10 >> 12) & 0xFF), b10 = (int)((p10 >> 22) & 0xFF);
+                    int r11 = (int)((p11 >> 2) & 0xFF), g11 = (int)((p11 >> 12) & 0xFF), b11 = (int)((p11 >> 22) & 0xFF);
+
+                    WriteNv12Block(yRow0, yRow1, uvRow, x, r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11);
+                }
+            });
+        }
+    }
+
+    private static void ConvertRgba16FloatToNv12(byte* src, int rowPitch, int width, int height, byte[] nv12, byte[] lut)
+    {
+        int uvOffset = width * height;
+        fixed (byte* dst = nv12)
+        fixed (byte* pLut = lut)
+        {
+            nint srcAddr = (nint)src;
+            nint yAddr = (nint)dst;
+            nint uvAddr = (nint)(dst + uvOffset);
+            nint lutAddr = (nint)pLut;
+            int pairs = height / 2;
+            Parallel.For(0, pairs, pair =>
+            {
+                int y = pair * 2;
+                ushort* row0 = (ushort*)((byte*)srcAddr + y * rowPitch);
+                ushort* row1 = (ushort*)((byte*)srcAddr + (y + 1) * rowPitch);
+                byte* yRow0 = (byte*)yAddr + y * width;
+                byte* yRow1 = (byte*)yAddr + (y + 1) * width;
+                byte* uvRow = (byte*)uvAddr + pair * width;
+                byte* t = (byte*)lutAddr;
+
+                for (int x = 0; x < width; x += 2)
+                {
+                    int x4 = x * 4;
+                    int r00 = t[row0[x4]], g00 = t[row0[x4 + 1]], b00 = t[row0[x4 + 2]];
+                    int r01 = t[row0[x4 + 4]], g01 = t[row0[x4 + 5]], b01 = t[row0[x4 + 6]];
+                    int r10 = t[row1[x4]], g10 = t[row1[x4 + 1]], b10 = t[row1[x4 + 2]];
+                    int r11 = t[row1[x4 + 4]], g11 = t[row1[x4 + 5]], b11 = t[row1[x4 + 6]];
+
+                    WriteNv12Block(yRow0, yRow1, uvRow, x, r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11);
+                }
+            });
+        }
+    }
+
+    private static void WriteNv12Block(
+        byte* yRow0, byte* yRow1, byte* uvRow, int x,
+        int r00, int g00, int b00,
+        int r01, int g01, int b01,
+        int r10, int g10, int b10,
+        int r11, int g11, int b11)
+    {
+        yRow0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+        yRow0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+        yRow1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+        yRow1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+        int rAvg = (r00 + r01 + r10 + r11) >> 2;
+        int gAvg = (g00 + g01 + g10 + g11) >> 2;
+        int bAvg = (b00 + b01 + b10 + b11) >> 2;
+
+        uvRow[x] = (byte)Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
+        uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
+    }
+
+    private static byte[] BuildHalfToSrgbLut()
+    {
+        byte[] lut = new byte[65536];
+        for (int i = 0; i < 65536; i++)
+        {
+            float lin = (float)BitConverter.UInt16BitsToHalf((ushort)i);
+            if (!float.IsFinite(lin) || lin <= 0f)
+            {
+                lut[i] = 0;
+                continue;
+            }
+            // Gentle highlight roll-off above 1.0 (80 nits SDR white in scRGB) so HDR highlights preserve detail
+            float mapped = lin <= 1.0f ? lin : (1.0f + (lin - 1.0f) / (1.0f + (lin - 1.0f))) * 0.5f + 0.5f;
+            mapped = Math.Clamp(mapped, 0f, 1f);
+            float srgb = mapped <= 0.0031308f
+                ? 12.92f * mapped
+                : 1.055f * MathF.Pow(mapped, 1.0f / 2.4f) - 0.055f;
+            lut[i] = (byte)Math.Clamp((int)MathF.Round(srgb * 255f), 0, 255);
+        }
+        return lut;
     }
 
     [DllImport("user32.dll")]
@@ -1034,7 +1214,6 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
         int cy = pt.Y - originY;
         if (cx < 2 || cy < 2 || cx >= width - 2 || cy >= height - 2) return;
 
-        // Crisp high-contrast pointer dot in Y plane
         for (int dy = -3; dy <= 3; dy++)
         {
             int py = cy + dy;
@@ -1070,6 +1249,9 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
     private int _pendingHaveOutput;
     private bool _providesSamples;
     private uint _outputBufferSize;
+    private Guid _outSubtype;
+    private int _framesFed;
+    private bool _hasProducedOutput;
     private byte[]? _cachedVps;
     private byte[]? _cachedSps;
     private byte[]? _cachedPps;
@@ -1077,23 +1259,31 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
     public string EncoderName { get; private set; } = "MF";
     public bool IsHevc { get; private set; }
     public bool IsHardware { get; private set; }
+    public bool IsPriming => !_hasProducedOutput && _framesFed < 16;
 
     public static MfVideoEncoder? TryCreate(int width, int height, int fps, int mbps, string codecPref)
     {
         var candidates = new List<(Guid Subtype, bool Hardware, bool Hevc)>();
-        bool wantHevc = codecPref.Equals("hevc", StringComparison.OrdinalIgnoreCase) ||
-                        codecPref.Equals("auto", StringComparison.OrdinalIgnoreCase);
-
-        if (wantHevc)
+        if (codecPref.Equals("hevc", StringComparison.OrdinalIgnoreCase))
         {
             candidates.Add((DxgiCom.MFVideoFormat_HEVC, true, true));
+            candidates.Add((DxgiCom.MFVideoFormat_H264, true, false));
         }
-        candidates.Add((DxgiCom.MFVideoFormat_H264, true, false));
+        else if (codecPref.Equals("h264", StringComparison.OrdinalIgnoreCase))
+        {
+            candidates.Add((DxgiCom.MFVideoFormat_H264, true, false));
+        }
+        else
+        {
+            // "auto": prefer hardware H.264 before hardware HEVC for lowest latency and widest compatibility
+            candidates.Add((DxgiCom.MFVideoFormat_H264, true, false));
+            candidates.Add((DxgiCom.MFVideoFormat_HEVC, true, true));
+        }
         candidates.Add((DxgiCom.MFVideoFormat_H264, false, false));
 
         foreach (var (subtype, hw, hevc) in candidates)
         {
-            var enc = new MfVideoEncoder { IsHevc = hevc, IsHardware = hw };
+            var enc = new MfVideoEncoder { IsHevc = hevc, IsHardware = hw, _outSubtype = subtype };
             if (enc.TryInitialize(width, height, fps, mbps, subtype, hw))
             {
                 return enc;
@@ -1159,7 +1349,6 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
 
     private bool ConfigureMft(IntPtr mft, int width, int height, int fps, int mbps, Guid outSubtype)
     {
-        // Unlock async hardware MFT if needed
         if (DxgiCom.MFT_GetAttributes(mft, out IntPtr attrs) == DxgiCom.S_OK && attrs != IntPtr.Zero)
         {
             try
@@ -1175,12 +1364,11 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
             }
         }
 
-        // Configure ICodecAPI low-latency settings before media types
         if (DxgiCom.QueryInterface(mft, DxgiCom.IID_ICodecAPI, out IntPtr codecApi) == DxgiCom.S_OK && codecApi != IntPtr.Zero)
         {
             _codecApi = codecApi;
             DxgiCom.CodecAPI_SetValueBool(_codecApi, DxgiCom.CODECAPI_AVLowLatencyMode, true);
-            DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncCommonRateControlMode, 0); // CBR
+            DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncCommonRateControlMode, 0);
             DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncCommonMeanBitRate, (uint)(mbps * 1_000_000));
             DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncMPVGOPSize, (uint)fps);
         }
@@ -1193,11 +1381,11 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
             DxgiCom.Attributes_SetGUID(outType, DxgiCom.MF_MT_MAJOR_TYPE, DxgiCom.MFMediaType_Video);
             DxgiCom.Attributes_SetGUID(outType, DxgiCom.MF_MT_SUBTYPE, outSubtype);
             DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_AVG_BITRATE, (uint)(mbps * 1_000_000));
-            DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_INTERLACE_MODE, 2); // Progressive
+            DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_INTERLACE_MODE, 2);
             DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_FRAME_SIZE, DxgiCom.Pack2UInt32((uint)width, (uint)height));
             DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_FRAME_RATE, DxgiCom.Pack2UInt32((uint)fps, 1));
             DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_PIXEL_ASPECT_RATIO, DxgiCom.Pack2UInt32(1, 1));
-            if (!IsHevc) DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_MPEG2_PROFILE, 77); // Main profile
+            if (!IsHevc) DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_MPEG2_PROFILE, 77);
 
             if (DxgiCom.MFT_SetOutputType(mft, 0, outType, 0) != DxgiCom.S_OK) return false;
 
@@ -1211,15 +1399,7 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
 
             if (DxgiCom.MFT_SetInputType(mft, 0, inType, 0) != DxgiCom.S_OK) return false;
 
-            if (DxgiCom.MFT_GetOutputStreamInfo(mft, 0, out DxgiCom.MFT_OUTPUT_STREAM_INFO streamInfo) == DxgiCom.S_OK)
-            {
-                _providesSamples = (streamInfo.dwFlags & DxgiCom.MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
-                _outputBufferSize = Math.Max(streamInfo.cbSize, (uint)(width * height));
-            }
-            else
-            {
-                _outputBufferSize = (uint)(width * height);
-            }
+            UpdateOutputStreamInfo(mft, width, height);
 
             DxgiCom.MFT_ProcessMessage(mft, DxgiCom.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, UIntPtr.Zero);
             DxgiCom.MFT_ProcessMessage(mft, DxgiCom.MFT_MESSAGE_NOTIFY_START_OF_STREAM, UIntPtr.Zero);
@@ -1233,7 +1413,6 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
             }
             else if (IsHardware)
             {
-                // Hardware MFTs must expose IMFMediaEventGenerator.
                 return false;
             }
 
@@ -1246,12 +1425,23 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
         }
     }
 
-    public void SetBitrate(uint bps)
+    private void UpdateOutputStreamInfo(IntPtr mft, int fallbackW, int fallbackH)
     {
-        if (_codecApi != IntPtr.Zero)
+        if (DxgiCom.MFT_GetOutputStreamInfo(mft, 0, out DxgiCom.MFT_OUTPUT_STREAM_INFO streamInfo) == DxgiCom.S_OK)
         {
-            DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncCommonMeanBitRate, bps);
+            _providesSamples = (streamInfo.dwFlags & DxgiCom.MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+            _outputBufferSize = Math.Max(streamInfo.cbSize, (uint)Math.Max(65536, fallbackW * fallbackH));
         }
+        else if (_outputBufferSize == 0)
+        {
+            _outputBufferSize = (uint)Math.Max(65536, fallbackW * fallbackH);
+        }
+    }
+
+    public bool SetBitrate(uint bps)
+    {
+        if (_codecApi == IntPtr.Zero) return false;
+        return DxgiCom.CodecAPI_SetValueUInt32(_codecApi, DxgiCom.CODECAPI_AVEncCommonMeanBitRate, bps) == DxgiCom.S_OK;
     }
 
     public void ForceKeyframe()
@@ -1267,41 +1457,104 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
         isKeyframe = false;
         if (_mft == IntPtr.Zero) return null;
 
-        IntPtr inSample = IntPtr.Zero;
-        IntPtr inBuf = IntPtr.Zero;
-        try
+        if (_isAsync)
         {
-            if (!TryCreateInputSample(nv12Data, sampleTimeHns, durationHns, out inSample, out inBuf))
-                return null;
+            PumpAsyncEvents();
 
-            if (_isAsync)
+            // Drain any already queued outputs first before feeding the next frame.
+            byte[]? latestReady = DrainAllPendingAsyncOutputs(capTimestampMs, ref isKeyframe);
+
+            if (!WaitForAsyncNeedInput(20))
             {
-                if (!WaitForAsyncNeedInput(80)) return null;
+                return latestReady;
+            }
+
+            IntPtr inSample = IntPtr.Zero;
+            IntPtr inBuf = IntPtr.Zero;
+            try
+            {
+                if (!TryCreateInputSample(nv12Data, sampleTimeHns, durationHns, out inSample, out inBuf))
+                    return latestReady;
+
                 int hrIn = DxgiCom.MFT_ProcessInput(_mft, 0, inSample, 0);
                 if (hrIn == DxgiCom.MF_E_NOTACCEPTING)
                 {
-                    if (!WaitForAsyncNeedInput(80)) return null;
-                    hrIn = DxgiCom.MFT_ProcessInput(_mft, 0, inSample, 0);
+                    latestReady = DrainAllPendingAsyncOutputs(capTimestampMs, ref isKeyframe) ?? latestReady;
+                    if (WaitForAsyncNeedInput(20))
+                    {
+                        hrIn = DxgiCom.MFT_ProcessInput(_mft, 0, inSample, 0);
+                    }
                 }
-                if (hrIn != DxgiCom.S_OK) return null;
-                if (_pendingNeedInput > 0) _pendingNeedInput--;
+                if (hrIn != DxgiCom.S_OK) return latestReady;
 
-                if (!WaitForAsyncHaveOutput(80)) return null;
-                byte[]? asyncPacket = DrainOutputSample(capTimestampMs, out isKeyframe);
-                if (_pendingHaveOutput > 0) _pendingHaveOutput--;
-                return asyncPacket;
+                _framesFed++;
+                if (_pendingNeedInput > 0) _pendingNeedInput--;
+            }
+            finally
+            {
+                DxgiCom.SafeRelease(ref inBuf);
+                DxgiCom.SafeRelease(ref inSample);
             }
 
-            int syncHr = DxgiCom.MFT_ProcessInput(_mft, 0, inSample, 0);
+            PumpAsyncEvents();
+            if (_pendingHaveOutput > 0)
+            {
+                return DrainAllPendingAsyncOutputs(capTimestampMs, ref isKeyframe) ?? latestReady;
+            }
+
+            // If the MFT already asked for another input frame (internal lookahead buffering >= 2 frames),
+            // return immediately so the loop feeds the next frame without wasting 80ms waiting.
+            if (_pendingNeedInput > 0)
+            {
+                return latestReady;
+            }
+
+            if (WaitForAsyncHaveOutput(20))
+            {
+                return DrainAllPendingAsyncOutputs(capTimestampMs, ref isKeyframe) ?? latestReady;
+            }
+            return latestReady;
+        }
+
+        // Synchronous MFT path
+        IntPtr syncSample = IntPtr.Zero;
+        IntPtr syncBuf = IntPtr.Zero;
+        try
+        {
+            if (!TryCreateInputSample(nv12Data, sampleTimeHns, durationHns, out syncSample, out syncBuf))
+                return null;
+
+            int syncHr = DxgiCom.MFT_ProcessInput(_mft, 0, syncSample, 0);
             if (syncHr != DxgiCom.S_OK) return null;
+            _framesFed++;
         }
         finally
         {
-            DxgiCom.SafeRelease(ref inBuf);
-            DxgiCom.SafeRelease(ref inSample);
+            DxgiCom.SafeRelease(ref syncBuf);
+            DxgiCom.SafeRelease(ref syncSample);
         }
 
-        return DrainOutputSample(capTimestampMs, out isKeyframe);
+        byte[]? pkt = DrainOutputSample(capTimestampMs, out isKeyframe);
+        if (pkt != null) _hasProducedOutput = true;
+        return pkt;
+    }
+
+    private byte[]? DrainAllPendingAsyncOutputs(ulong capTimestampMs, ref bool anyKeyframe)
+    {
+        byte[]? latest = null;
+        while (_pendingHaveOutput > 0)
+        {
+            _pendingHaveOutput--;
+            byte[]? pkt = DrainOutputSample(capTimestampMs, out bool kf);
+            if (pkt != null)
+            {
+                _hasProducedOutput = true;
+                latest = pkt;
+                if (kf) anyKeyframe = true;
+            }
+            PumpAsyncEvents();
+        }
+        return latest;
     }
 
     private bool TryCreateInputSample(byte[] nv12Data, long sampleTimeHns, long durationHns, out IntPtr inSample, out IntPtr inBuf)
@@ -1364,88 +1617,133 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
 
     private bool WaitForAsyncNeedInput(int timeoutMs)
     {
+        PumpAsyncEvents();
+        if (_pendingNeedInput > 0) return true;
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs)
         {
+            Thread.Sleep(1);
             PumpAsyncEvents();
             if (_pendingNeedInput > 0) return true;
-            Thread.Sleep(1);
         }
-        PumpAsyncEvents();
         return _pendingNeedInput > 0;
     }
 
     private bool WaitForAsyncHaveOutput(int timeoutMs)
     {
+        PumpAsyncEvents();
+        if (_pendingHaveOutput > 0) return true;
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs)
         {
+            Thread.Sleep(1);
             PumpAsyncEvents();
             if (_pendingHaveOutput > 0) return true;
-            Thread.Sleep(1);
         }
-        PumpAsyncEvents();
         return _pendingHaveOutput > 0;
+    }
+
+    private bool HandleStreamChange()
+    {
+        IntPtr chosenType = IntPtr.Zero;
+        for (uint idx = 0; ; idx++)
+        {
+            int hr = DxgiCom.MFT_GetOutputAvailableType(_mft, 0, idx, out IntPtr avail);
+            if (hr != DxgiCom.S_OK || avail == IntPtr.Zero) break;
+
+            if (DxgiCom.Attributes_GetGUID(avail, DxgiCom.MF_MT_SUBTYPE, out Guid sub) == DxgiCom.S_OK &&
+                sub == _outSubtype)
+            {
+                chosenType = avail;
+                break;
+            }
+            if (chosenType == IntPtr.Zero) chosenType = avail;
+            else DxgiCom.Release(avail);
+        }
+
+        if (chosenType == IntPtr.Zero) return false;
+        try
+        {
+            if (DxgiCom.MFT_SetOutputType(_mft, 0, chosenType, 0) != DxgiCom.S_OK)
+                return false;
+            UpdateOutputStreamInfo(_mft, 1920, 1080);
+            return true;
+        }
+        finally
+        {
+            DxgiCom.Release(chosenType);
+        }
     }
 
     private byte[]? DrainOutputSample(ulong capTimestampMs, out bool isKeyframe)
     {
         isKeyframe = false;
-        IntPtr outSample = IntPtr.Zero;
-        IntPtr outMemBuf = IntPtr.Zero;
-        try
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            var outData = new DxgiCom.MFT_OUTPUT_DATA_BUFFER { dwStreamID = 0 };
-            if (!_providesSamples)
-            {
-                if (DxgiCom.MFCreateSample(&outSample) != DxgiCom.S_OK) return null;
-                if (DxgiCom.MFCreateMemoryBuffer(_outputBufferSize, &outMemBuf) != DxgiCom.S_OK) return null;
-                DxgiCom.Sample_AddBuffer(outSample, outMemBuf);
-                outData.pSample = outSample;
-            }
-
-            int hrOut = DxgiCom.MFT_ProcessOutput(_mft, 0, 1, ref outData, out _);
-            if (outData.pEvents != IntPtr.Zero) DxgiCom.Release(outData.pEvents);
-
-            if (hrOut == DxgiCom.MF_E_TRANSFORM_NEED_MORE_INPUT) return null;
-            if (hrOut != DxgiCom.S_OK || outData.pSample == IntPtr.Zero) return null;
-
-            IntPtr resultSample = outData.pSample;
+            IntPtr outSample = IntPtr.Zero;
+            IntPtr outMemBuf = IntPtr.Zero;
             try
             {
-                if (DxgiCom.Sample_ConvertToContiguousBuffer(resultSample, out IntPtr contigBuf) != DxgiCom.S_OK || contigBuf == IntPtr.Zero)
-                    return null;
+                var outData = new DxgiCom.MFT_OUTPUT_DATA_BUFFER { dwStreamID = 0 };
+                if (!_providesSamples)
+                {
+                    if (DxgiCom.MFCreateSample(&outSample) != DxgiCom.S_OK) return null;
+                    if (DxgiCom.MFCreateMemoryBuffer(_outputBufferSize, &outMemBuf) != DxgiCom.S_OK) return null;
+                    DxgiCom.Sample_AddBuffer(outSample, outMemBuf);
+                    outData.pSample = outSample;
+                }
 
+                int hrOut = DxgiCom.MFT_ProcessOutput(_mft, 0, 1, ref outData, out _);
+                if (outData.pEvents != IntPtr.Zero) DxgiCom.Release(outData.pEvents);
+
+                if (hrOut == DxgiCom.MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0)
+                {
+                    if (outData.pSample != IntPtr.Zero && _providesSamples) DxgiCom.Release(outData.pSample);
+                    if (HandleStreamChange()) continue;
+                    return null;
+                }
+
+                if (hrOut == DxgiCom.MF_E_TRANSFORM_NEED_MORE_INPUT) return null;
+                if (hrOut != DxgiCom.S_OK || outData.pSample == IntPtr.Zero) return null;
+
+                IntPtr resultSample = outData.pSample;
                 try
                 {
-                    if (DxgiCom.Buffer_Lock(contigBuf, out IntPtr pOut, out _, out uint curLen) != DxgiCom.S_OK || curLen == 0)
+                    if (DxgiCom.Sample_ConvertToContiguousBuffer(resultSample, out IntPtr contigBuf) != DxgiCom.S_OK || contigBuf == IntPtr.Zero)
                         return null;
 
                     try
                     {
-                        var annexB = new ReadOnlySpan<byte>((void*)pOut, (int)curLen);
-                        return BuildLengthPrefixedPacket(annexB, capTimestampMs, out isKeyframe);
+                        if (DxgiCom.Buffer_Lock(contigBuf, out IntPtr pOut, out _, out uint curLen) != DxgiCom.S_OK || curLen == 0)
+                            return null;
+
+                        try
+                        {
+                            var annexB = new ReadOnlySpan<byte>((void*)pOut, (int)curLen);
+                            return BuildLengthPrefixedPacket(annexB, capTimestampMs, out isKeyframe);
+                        }
+                        finally
+                        {
+                            DxgiCom.Buffer_Unlock(contigBuf);
+                        }
                     }
                     finally
                     {
-                        DxgiCom.Buffer_Unlock(contigBuf);
+                        DxgiCom.Release(contigBuf);
                     }
                 }
                 finally
                 {
-                    DxgiCom.Release(contigBuf);
+                    if (_providesSamples) DxgiCom.Release(resultSample);
                 }
             }
             finally
             {
-                if (_providesSamples) DxgiCom.Release(resultSample);
+                DxgiCom.SafeRelease(ref outMemBuf);
+                DxgiCom.SafeRelease(ref outSample);
             }
         }
-        finally
-        {
-            DxgiCom.SafeRelease(ref outMemBuf);
-            DxgiCom.SafeRelease(ref outSample);
-        }
+        return null;
     }
 
     private byte[]? BuildLengthPrefixedPacket(ReadOnlySpan<byte> annexB, ulong capTimestampMs, out bool isKeyframe)
@@ -1454,54 +1752,54 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
         var nals = SplitAnnexBNals(annexB);
         if (nals.Count == 0) return null;
 
-        bool hasParamSets = false;
+        bool sawVps = false;
+        bool sawSps = false;
+        bool sawPps = false;
         foreach (byte[] nal in nals)
         {
             if (nal.Length == 0) continue;
             if (IsHevc)
             {
                 int nalType = (nal[0] >> 1) & 0x3F;
-                if (nalType == 32) { _cachedVps = nal; hasParamSets = true; }
-                else if (nalType == 33) { _cachedSps = nal; hasParamSets = true; }
-                else if (nalType == 34) { _cachedPps = nal; hasParamSets = true; }
+                if (nalType == 32) { _cachedVps = nal; sawVps = true; }
+                else if (nalType == 33) { _cachedSps = nal; sawSps = true; }
+                else if (nalType == 34) { _cachedPps = nal; sawPps = true; }
                 else if (nalType is >= 16 and <= 21) { isKeyframe = true; }
             }
             else
             {
                 int nalType = nal[0] & 0x1F;
-                if (nalType == 7) { _cachedSps = nal; hasParamSets = true; }
-                else if (nalType == 8) { _cachedPps = nal; hasParamSets = true; }
+                if (nalType == 7) { _cachedSps = nal; sawSps = true; }
+                else if (nalType == 8) { _cachedPps = nal; sawPps = true; }
                 else if (nalType == 5) { isKeyframe = true; }
             }
         }
 
-        // On keyframes, ensure parameter sets are prepended
         var finalNals = new List<byte[]>(nals.Count + 3);
-        if (isKeyframe && !hasParamSets)
+        if (isKeyframe)
         {
             if (IsHevc)
             {
-                if (_cachedVps != null) { finalNals.Add(_cachedVps); hasParamSets = true; }
-                if (_cachedSps != null) { finalNals.Add(_cachedSps); hasParamSets = true; }
-                if (_cachedPps != null) { finalNals.Add(_cachedPps); hasParamSets = true; }
+                if (!sawVps && _cachedVps != null) { finalNals.Add(_cachedVps); sawVps = true; }
+                if (!sawSps && _cachedSps != null) { finalNals.Add(_cachedSps); sawSps = true; }
+                if (!sawPps && _cachedPps != null) { finalNals.Add(_cachedPps); sawPps = true; }
             }
             else
             {
-                if (_cachedSps != null) { finalNals.Add(_cachedSps); hasParamSets = true; }
-                if (_cachedPps != null) { finalNals.Add(_cachedPps); hasParamSets = true; }
+                if (!sawSps && _cachedSps != null) { finalNals.Add(_cachedSps); sawSps = true; }
+                if (!sawPps && _cachedPps != null) { finalNals.Add(_cachedPps); sawPps = true; }
             }
         }
         finalNals.AddRange(nals);
+        bool hasParamSets = sawVps || sawSps || sawPps;
 
         int payloadBytes = 0;
         foreach (byte[] n in finalNals) payloadBytes += 4 + n.Length;
 
-        // v2.0 12-byte header: [0]=0x03(H264)/0x04(HEVC), [1]=flags, [2..9]=capTimestampMs(u64 LE), [10..11]=encMs(u16 LE)
         byte[] packet = new byte[12 + payloadBytes];
         packet[0] = IsHevc ? (byte)0x04 : (byte)0x03;
         packet[1] = (byte)((isKeyframe ? 1 : 0) | (hasParamSets ? 2 : 0));
         BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(2, 8), capTimestampMs);
-        // encMs filled by caller at [10..11]
 
         int offset = 12;
         foreach (byte[] n in finalNals)

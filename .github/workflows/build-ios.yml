@@ -1,4 +1,4 @@
-name: Build CI (iPadOS IPA + .NET 8 Windows Host)
+name: Build iOS & Windows
 
 on:
   push:
@@ -71,7 +71,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Publish iPadTollPortable.exe (.NET 8 Single-File)
-        run: dotnet publish host/iPadTollHost/iPadTollHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
+        run: dotnet publish host/iPadTollHost/iPadTollHost.csproj -c Release -r win-x64 -p:DebugType=none -o publish
 
       - name: Upload Windows host artifact
         uses: actions/upload-artifact@v4

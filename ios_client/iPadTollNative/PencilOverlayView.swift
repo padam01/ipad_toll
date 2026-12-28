@@ -1,6 +1,6 @@
 import UIKit
 
-/// Native UIKit overlay implementing Wacom + Astropad Studio v2.0 input:
+/// Native UIKit overlay implementing Wacom + Astropad Studio v2.1.3 input:
 /// - True Apple Pencil Hover with tilt & barrel-roll reactive nib indicator
 /// - 240Hz batched 24-byte binary pen frames (`0x10`) with 3-point pressure curve
 /// - 300ms palm rejection after lifting Apple Pencil + 1-tap Finger Lock
@@ -85,6 +85,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private var shouldReconnect = false
     private var authFailed = false
     private var triedTokenAuth = false
+    private var triedPinAuth = false
+    private var pinningRejected = false
     private var reconnectAttempt = 0
     private var reconnectWorkItem: DispatchWorkItem?
     private var inFlightSendCount = 0
@@ -182,8 +184,13 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         addGestureRecognizer(threeFingerTap)
         threeFingerTapRef = threeFingerTap
 
-        // A 2-finger drag is pan, not Undo. Redo stays on a 3-finger tap.
+        // Prevent staggered 2/3-finger taps from racing with 1-finger Orbit, 2-finger Pan, or Pinch.
+        twoFingerTap.require(toFail: oneFingerPan)
+        threeFingerTap.require(toFail: oneFingerPan)
         twoFingerTap.require(toFail: twoFingerPan)
+        threeFingerTap.require(toFail: twoFingerPan)
+        twoFingerTap.require(toFail: pinch)
+        threeFingerTap.require(toFail: pinch)
         twoFingerTap.require(toFail: threeFingerTap)
 
         // 7. Apple Pencil Double-Tap & Squeeze
@@ -269,12 +276,14 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
 
         if fingerGestureMode == .blenderViewport {
+            // Always initialize lastPinchScale on .began even if pan looks dominant initially.
+            if recognizer.state == .began {
+                lastPinchScale = max(0.01, recognizer.scale)
+            }
             if twoFingerPanLooksDominant {
                 return
             }
-            if recognizer.state == .began {
-                lastPinchScale = max(0.01, recognizer.scale)
-            } else if recognizer.state == .changed {
+            if recognizer.state == .changed {
                 let currentScale = max(0.01, recognizer.scale)
                 let logDelta = log2(currentScale / lastPinchScale)
                 let step: CGFloat = 0.08
@@ -492,6 +501,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         activeUseTLS = useTLS
         hasConfigured = true
         authFailed = false
+        pinningRejected = false
         reconnectAttempt = 0
         shouldReconnect = true
 
@@ -582,6 +592,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         webSocketTask = task
         isConnected = false
         triedTokenAuth = false
+        triedPinAuth = false
+        pinningRejected = false
         inFlightSendCount = 0
 
         task.resume()
@@ -598,7 +610,21 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         inFlightSendCount = 0
     }
 
+    private func failPinning() {
+        authFailed = true
+        shouldReconnect = false
+        isConnected = false
+        releaseAllInputs(sendToHost: false)
+        teardownSocketImmediate()
+        onStatusChange?("TLS tanúsítvány eltérés")
+        onAuthFailure?("TLS tanúsítvány eltérés")
+    }
+
     private func scheduleReconnect(status: String) {
+        if pinningRejected {
+            failPinning()
+            return
+        }
         releaseAllInputs(sendToHost: false)
         teardownSocketImmediate()
 
@@ -626,6 +652,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
                 "deviceId": activeDeviceId
             ])
         } else {
+            triedPinAuth = true
             sendJSON([
                 "type": "auth",
                 "pin": activePin,
@@ -644,6 +671,10 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             challenge,
             expectedFingerprint: activeFingerprint,
             useTLS: activeUseTLS,
+            onRejected: { [weak self] in
+                guard let self, session === self.urlSession else { return }
+                self.pinningRejected = true
+            },
             completionHandler: completionHandler
         )
     }
@@ -673,15 +704,16 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        if pinningRejected && !authFailed {
+            failPinning()
+            return
+        }
         guard session === self.urlSession, task === self.webSocketTask else { return }
         if let err = error as NSError?,
            err.domain == NSURLErrorDomain,
            (err.code == NSURLErrorCancelled || err.code == NSURLErrorServerCertificateUntrusted),
            activeUseTLS, !authFailed, shouldReconnect {
-            authFailed = true
-            shouldReconnect = false
-            onStatusChange?("TLS tanúsítvány eltérés")
-            onAuthFailure?("TLS tanúsítvány eltérés")
+            failPinning()
             return
         }
         if error != nil {
@@ -702,7 +734,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
                 }
             case .failure:
                 if task === self.webSocketTask {
-                    self.scheduleReconnect(status: "WS megszakadt")
+                    if self.pinningRejected {
+                        self.failPinning()
+                    } else {
+                        self.scheduleReconnect(status: "WS megszakadt")
+                    }
                 }
             }
         }
@@ -729,7 +765,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             sendJSON(["type": "register", "role": "ipad-pen"])
 
         case "auth-fail":
-            if triedTokenAuth && !activePin.isEmpty {
+            if triedTokenAuth && !triedPinAuth && !activePin.isEmpty {
                 activeToken = ""
                 sendAuth()
                 return
@@ -1059,7 +1095,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
         let (tx, ty) = contactTiltDegrees(for: touch)
         let twist = contactTwistDegrees(for: touch)
-        let sample = makePenSample(
+        let isFinger = (touch.type != .pencil)
+        let upSample = makePenSample(
             state: 3, // up
             point: loc,
             pressure: 0,
@@ -1067,9 +1104,26 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             tiltYDeg: ty,
             twistDeg: twist,
             mode: mode,
-            isFinger: touch.type != .pencil
+            isFinger: isFinger
         )
-        sendBinaryPenBatch([sample], droppable: false)
+
+        // On iPads without Pencil Hover (or for finger touches), emit `leave` (state=4) right after `up`
+        // so Windows clears POINTER_FLAG_INRANGE between strokes.
+        if isFinger || !hasSeenHover {
+            let leaveSample = makePenSample(
+                state: 4, // leave
+                point: loc,
+                pressure: 0,
+                tiltXDeg: 0,
+                tiltYDeg: 0,
+                twistDeg: 0,
+                mode: mode,
+                isFinger: isFinger
+            )
+            sendBinaryPenBatch([upSample, leaveSample], droppable: false)
+        } else {
+            sendBinaryPenBatch([upSample], droppable: false)
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1139,13 +1193,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return pressureCurve.evaluate(raw)
         }
 
-        if pressureMode == .auto {
-            return 1.0
-        }
-
-        guard touch.maximumPossibleForce > 0 else { return 1.0 }
-        let raw = min(1.0, max(0.001, touch.force / touch.maximumPossibleForce))
-        return pressureCurve.evaluate(raw)
+        // Finger (.direct) touches always send 100% without overwriting Pencil hardware capability.
+        return 1.0
     }
 
     private func contactTiltDegrees(for touch: UITouch) -> (CGFloat, CGFloat) {

@@ -15,6 +15,7 @@ public static class FirewallDiagnostics
     private const int NET_FW_PROFILE2_PUBLIC = 4;
     private const int NET_FW_IP_PROTOCOL_TCP = 6;
     private const int NET_FW_RULE_DIR_IN = 1;
+    private const int NET_FW_ACTION_BLOCK = 0;
     private const int NET_FW_ACTION_ALLOW = 1;
 
     public static FirewallCheckResult CheckTcpPort(int port)
@@ -29,9 +30,10 @@ public static class FirewallDiagnostics
 
             dynamic policy = Activator.CreateInstance(policyType)!;
             int profiles = (int)policy.CurrentProfileTypes;
-            string profileName = ProfileName(profiles);
-            bool enabled = IsProfileEnabled(policy, profiles);
-            bool allowed = !enabled || HasAllowRule(policy, port, profiles);
+            int enabledProfiles = GetEnabledProfileMask(policy, profiles);
+            string profileName = ProfileName(enabledProfiles != 0 ? enabledProfiles : profiles);
+            bool enabled = enabledProfiles != 0;
+            bool allowed = !enabled || HasAllowRule(policy, port, enabledProfiles);
 
             string message;
             if (!enabled)
@@ -46,7 +48,7 @@ public static class FirewallDiagnostics
             {
                 message =
                     $"A Windows tűzfal blokkolhatja a TCP {port} portot ({profileName} profil). " +
-                    "Wi-Fi kapcsolathoz engedélyezd a bejövő TCP szabályt a Privát hálózaton, vagy futtasd a tálcamenü „Tűzfal szabály hozzáadása” pontját rendszergazdaként.";
+                    "Wi-Fi kapcsolathoz engedélyezd a bejövő TCP szabályt, vagy futtasd a tálcamenü „Tűzfal szabály hozzáadása” pontját rendszergazdaként.";
             }
 
             return new FirewallCheckResult
@@ -76,18 +78,36 @@ public static class FirewallDiagnostics
             }
 
             dynamic policy = Activator.CreateInstance(policyType)!;
+            string ruleName = $"iPad Toll Host (TCP {port})";
+
+            // Remove any stale/duplicate rule with the same name first.
+            try { policy.Rules.Remove(ruleName); } catch { }
+
+            int activeProfiles = (int)policy.CurrentProfileTypes;
+            int targetProfiles = NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN | (activeProfiles & NET_FW_PROFILE2_PUBLIC);
+            if (targetProfiles == 0) targetProfiles = NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN;
+
+            string? ourExe = GetOurExePath();
             dynamic rule = Activator.CreateInstance(ruleType)!;
-            rule.Name = $"iPad Toll Host (TCP {port})";
-            rule.Description = "iPad Toll v2.0 bejövő TCP engedélyezése";
+            rule.Name = ruleName;
+            rule.Description = "iPad Toll v2.1.3 bejövő TCP engedélyezése";
             rule.Protocol = NET_FW_IP_PROTOCOL_TCP;
             rule.LocalPorts = port.ToString();
             rule.Direction = NET_FW_RULE_DIR_IN;
             rule.Action = NET_FW_ACTION_ALLOW;
+            if (!string.IsNullOrWhiteSpace(ourExe) && ourExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                rule.ApplicationName = ourExe;
+            }
             rule.Enabled = true;
-            rule.Profiles = NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN;
+            rule.Profiles = targetProfiles;
             rule.InterfaceTypes = "All";
             policy.Rules.Add(rule);
-            message = $"Tűzfal szabály hozzáadva: bejövő TCP {port} (Domain + Privát).";
+
+            string profLabel = (targetProfiles & NET_FW_PROFILE2_PUBLIC) != 0
+                ? "Domain + Privát + Nyilvános"
+                : "Domain + Privát";
+            message = $"Tűzfal szabály frissítve/hozzáadva: bejövő TCP {port} ({profLabel}).";
             return true;
         }
         catch (UnauthorizedAccessException)
@@ -102,32 +122,30 @@ public static class FirewallDiagnostics
         }
     }
 
-    private static bool IsProfileEnabled(dynamic policy, int profiles)
+    private static int GetEnabledProfileMask(dynamic policy, int profiles)
     {
+        int mask = 0;
         try
         {
             if ((profiles & NET_FW_PROFILE2_PRIVATE) != 0 && (bool)policy.FirewallEnabled[NET_FW_PROFILE2_PRIVATE])
-                return true;
+                mask |= NET_FW_PROFILE2_PRIVATE;
             if ((profiles & NET_FW_PROFILE2_DOMAIN) != 0 && (bool)policy.FirewallEnabled[NET_FW_PROFILE2_DOMAIN])
-                return true;
+                mask |= NET_FW_PROFILE2_DOMAIN;
             if ((profiles & NET_FW_PROFILE2_PUBLIC) != 0 && (bool)policy.FirewallEnabled[NET_FW_PROFILE2_PUBLIC])
-                return true;
+                mask |= NET_FW_PROFILE2_PUBLIC;
         }
         catch
         {
-            return true;
+            return profiles != 0 ? profiles : NET_FW_PROFILE2_PRIVATE;
         }
-        return false;
+        return mask;
     }
 
-    private static bool HasAllowRule(dynamic policy, int port, int profiles)
+    private static bool HasAllowRule(dynamic policy, int port, int enabledProfiles)
     {
-        string ourExe = "";
-        try { ourExe = Environment.ProcessPath ?? ""; } catch { }
-        if (string.IsNullOrWhiteSpace(ourExe))
-        {
-            ourExe = AppContext.BaseDirectory;
-        }
+        string ourExe = GetOurExePath();
+        int allowedProfiles = 0;
+        int blockedProfiles = 0;
 
         try
         {
@@ -137,10 +155,16 @@ public static class FirewallDiagnostics
                 {
                     if (!(bool)rule.Enabled) continue;
                     if ((int)rule.Direction != NET_FW_RULE_DIR_IN) continue;
-                    if ((int)rule.Action != NET_FW_ACTION_ALLOW) continue;
-                    if ((int)rule.Protocol != NET_FW_IP_PROTOCOL_TCP && (int)rule.Protocol != 256) continue;
+
+                    int action = (int)rule.Action;
+                    if (action != NET_FW_ACTION_ALLOW && action != NET_FW_ACTION_BLOCK) continue;
+
+                    int proto = (int)rule.Protocol;
+                    if (proto != NET_FW_IP_PROTOCOL_TCP && proto != 256) continue;
+
                     int ruleProfiles = (int)rule.Profiles;
-                    if (ruleProfiles != 0x7FFFFFFF && (ruleProfiles & profiles) == 0) continue;
+                    int covered = ruleProfiles == 0x7FFFFFFF ? enabledProfiles : (ruleProfiles & enabledProfiles);
+                    if (covered == 0) continue;
 
                     string? localPorts = rule.LocalPorts as string;
                     string? app = rule.ApplicationName as string;
@@ -149,10 +173,17 @@ public static class FirewallDiagnostics
                     bool appOurs = AppMatches(app, ourExe);
                     bool portListed = !portsAny && PortListContains(localPorts!, port);
 
-                    // UWP / Store rules often expose empty ports + empty app through COM.
-                    // Only count a rule when it names this host executable or this TCP port.
-                    if (portListed && (appAny || appOurs)) return true;
-                    if (portsAny && appOurs) return true;
+                    bool matchesHost = (portListed && (appAny || appOurs)) || (portsAny && appOurs);
+                    if (!matchesHost) continue;
+
+                    if (action == NET_FW_ACTION_BLOCK)
+                    {
+                        blockedProfiles |= covered;
+                    }
+                    else
+                    {
+                        allowedProfiles |= covered;
+                    }
                 }
                 catch
                 {
@@ -164,7 +195,15 @@ public static class FirewallDiagnostics
         {
             return false;
         }
-        return false;
+
+        // Every enabled active profile must be allowed and not explicitly blocked.
+        return (allowedProfiles & ~blockedProfiles & enabledProfiles) == enabledProfiles;
+    }
+
+    private static string GetOurExePath()
+    {
+        try { return Environment.ProcessPath ?? ""; }
+        catch { return ""; }
     }
 
     private static bool AppMatches(string? app, string ourExe)
@@ -173,12 +212,12 @@ public static class FirewallDiagnostics
             return false;
         try
         {
-            return string.Equals(Path.GetFullPath(app), Path.GetFullPath(ourExe), StringComparison.OrdinalIgnoreCase)
-                || string.Equals(Path.GetFileName(app), Path.GetFileName(ourExe), StringComparison.OrdinalIgnoreCase);
+            string expandedApp = Environment.ExpandEnvironmentVariables(app.Trim());
+            return string.Equals(Path.GetFullPath(expandedApp), Path.GetFullPath(ourExe), StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
-            return app.EndsWith("iPadTollPortable.exe", StringComparison.OrdinalIgnoreCase);
+            return false;
         }
     }
 
@@ -201,10 +240,11 @@ public static class FirewallDiagnostics
 
     private static string ProfileName(int profiles)
     {
-        if ((profiles & NET_FW_PROFILE2_PRIVATE) != 0) return "Privát";
-        if ((profiles & NET_FW_PROFILE2_DOMAIN) != 0) return "Domain";
-        if ((profiles & NET_FW_PROFILE2_PUBLIC) != 0) return "Nyilvános";
-        return "ismeretlen";
+        var names = new List<string>(3);
+        if ((profiles & NET_FW_PROFILE2_PRIVATE) != 0) names.Add("Privát");
+        if ((profiles & NET_FW_PROFILE2_DOMAIN) != 0) names.Add("Domain");
+        if ((profiles & NET_FW_PROFILE2_PUBLIC) != 0) names.Add("Nyilvános");
+        return names.Count > 0 ? string.Join(" + ", names) : "ismeretlen";
     }
 
     private static FirewallCheckResult Unknown(string message) => new()

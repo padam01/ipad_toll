@@ -17,8 +17,19 @@ public sealed class HostServer : IDisposable
     private const int MaxConnections = 8;
     private const int MaxIncomingBytes = 65536;
     private const int HandshakeTimeoutMs = 5000;
+    private const int MaxIpFailures = 5;
+    private const int MaxGlobalFailures = 15;
+    private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan LockoutDuration = TimeSpan.FromSeconds(60);
 
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    private sealed class AuthFailureBucket
+    {
+        public int Count;
+        public DateTime WindowStartUtc;
+        public DateTime BlockedUntilUtc;
+    }
 
     private readonly HostConfig _config;
     private readonly int _port;
@@ -27,6 +38,12 @@ public sealed class HostServer : IDisposable
     private readonly string _sessionPin;
 
     private readonly ConcurrentDictionary<ClientSession, byte> _clients = new();
+    private readonly ConcurrentDictionary<string, AuthFailureBucket> _ipAuthFailures = new();
+    private readonly object _globalAuthLock = new();
+    private int _globalFailCount;
+    private DateTime _globalWindowStartUtc = DateTime.UtcNow;
+    private DateTime _globalBlockedUntilUtc = DateTime.MinValue;
+
     private readonly VideoPipeline _video;
     private int _activeConnections;
 
@@ -41,6 +58,7 @@ public sealed class HostServer : IDisposable
     public string TlsFingerprint => _config.TlsFingerprintSha256;
     public VideoPipeline Video => _video;
     public int ConnectedClientCount => _clients.Count;
+    public int TrustedDeviceCount => _config.TrustedDeviceCount;
 
     public HostServer(HostConfig config, int port, bool useTls, bool noPin, string? customPin)
     {
@@ -56,7 +74,16 @@ public sealed class HostServer : IDisposable
             BroadcastDiagnostic);
 
         NativeInput.UipiBlocked += msg => BroadcastDiagnostic("uipi_blocked", msg);
+        VirtualDisplay.StateChanged += OnVirtualDisplayStateChanged;
     }
+
+    private void OnVirtualDisplayStateChanged()
+    {
+        string[] mons = NativeInput.GetMonitorWireDescriptors();
+        BroadcastMonitors(mons);
+    }
+
+    public int RevokeTrustedDevices() => _config.RevokeAllTrustedDevices();
 
     public bool TryStart(out string? errorMessage)
     {
@@ -79,6 +106,7 @@ public sealed class HostServer : IDisposable
 
     public void Dispose()
     {
+        VirtualDisplay.StateChanged -= OnVirtualDisplayStateChanged;
         try { _cts?.Cancel(); } catch { }
         try { _video.Stop(); } catch { }
         try { _listener?.Stop(); } catch { }
@@ -135,6 +163,16 @@ public sealed class HostServer : IDisposable
             tcp.Dispose();
             return;
         }
+
+        string remoteIp = "unknown";
+        try
+        {
+            if (tcp.Client.RemoteEndPoint is IPEndPoint ep)
+            {
+                remoteIp = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4().ToString() : ep.Address.ToString();
+            }
+        }
+        catch { }
 
         Stream? transportStream = null;
         try
@@ -194,7 +232,7 @@ public sealed class HostServer : IDisposable
 
             if (!wantsUpgrade)
             {
-                await WriteHttpResponseAsync(transportStream, "200 OK", "iPad Toll v2.0 Portable Host fut. Csatlakozz a natív iPad appból!", hsCts.Token);
+                await WriteHttpResponseAsync(transportStream, "200 OK", "iPad Toll v2.1.3 Portable Host fut. Csatlakozz a natív iPad appból!", hsCts.Token);
                 return;
             }
 
@@ -231,7 +269,7 @@ public sealed class HostServer : IDisposable
                 subProtocol: null,
                 keepAliveInterval: TimeSpan.FromSeconds(15));
 
-            await RunWebSocketSessionAsync(ws, transport: "wifi", preAuthenticated: _noPin, ct);
+            await RunWebSocketSessionAsync(ws, transport: "wifi", remoteIp: remoteIp, preAuthenticated: _noPin, ct);
         }
         catch (OperationCanceledException) { }
         catch { }
@@ -249,12 +287,16 @@ public sealed class HostServer : IDisposable
     public async Task AttachUsbClientAsync(WebSocket ws, int deviceId, CancellationToken ct)
     {
         HostLog.Info($"[USB-C] Session indítása (DeviceID={deviceId})");
-        await RunWebSocketSessionAsync(ws, transport: "usb", preAuthenticated: true, ct);
+        await RunWebSocketSessionAsync(ws, transport: "usb", remoteIp: "usb", preAuthenticated: true, ct);
     }
 
-    private async Task RunWebSocketSessionAsync(WebSocket ws, string transport, bool preAuthenticated, CancellationToken ct)
+    private async Task RunWebSocketSessionAsync(WebSocket ws, string transport, string remoteIp, bool preAuthenticated, CancellationToken ct)
     {
-        using var session = new ClientSession(ws, transport, preAuthenticated, () => _video.ReportFrameDrop());
+        using var session = new ClientSession(ws, transport, remoteIp, preAuthenticated, () =>
+        {
+            _video.ReportFrameDrop();
+            _video.RequestKeyframe();
+        });
         _clients.TryAdd(session, 0);
 
         if (transport == "usb")
@@ -296,11 +338,9 @@ public sealed class HostServer : IDisposable
                     msgType = res.MessageType;
                     if (msgStream.Length + res.Count > MaxIncomingBytes)
                     {
-                        try
-                        {
-                            await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Payload too large", CancellationToken.None);
-                        }
-                        catch { }
+                        await session.SendTextImmediateAndCloseAsync(
+                            "{\"type\":\"diagnostic\",\"code\":\"info\",\"msg\":\"Üzenet méretkorlát túllépve\"}",
+                            WebSocketCloseStatus.MessageTooBig);
                         return;
                     }
 
@@ -534,6 +574,80 @@ public sealed class HostServer : IDisposable
         }
     }
 
+    private bool IsAuthRateLimited(string remoteIp, out string reason)
+    {
+        DateTime now = DateTime.UtcNow;
+        lock (_globalAuthLock)
+        {
+            if (now < _globalBlockedUntilUtc)
+            {
+                reason = "Túl sok sikertelen hitelesítés — várj 60 másodpercet.";
+                return true;
+            }
+        }
+
+        if (_ipAuthFailures.TryGetValue(remoteIp, out AuthFailureBucket? bucket))
+        {
+            lock (bucket)
+            {
+                if (now < bucket.BlockedUntilUtc)
+                {
+                    reason = "Túl sok sikertelen PIN próbálkozás erről az IP-ről — várj 60 másodpercet.";
+                    return true;
+                }
+            }
+        }
+
+        reason = "";
+        return false;
+    }
+
+    private void ClearIpAuthFailures(string remoteIp)
+    {
+        _ipAuthFailures.TryRemove(remoteIp, out _);
+    }
+
+    private bool RecordAuthFailure(string remoteIp)
+    {
+        DateTime now = DateTime.UtcNow;
+        bool ipLocked = false;
+        AuthFailureBucket bucket = _ipAuthFailures.GetOrAdd(remoteIp, _ => new AuthFailureBucket { WindowStartUtc = now });
+        lock (bucket)
+        {
+            if (now - bucket.WindowStartUtc > FailureWindow)
+            {
+                bucket.Count = 0;
+                bucket.WindowStartUtc = now;
+            }
+            bucket.Count++;
+            if (bucket.Count >= MaxIpFailures)
+            {
+                bucket.BlockedUntilUtc = now + LockoutDuration;
+                bucket.Count = 0;
+                ipLocked = true;
+            }
+        }
+
+        bool globalLocked = false;
+        lock (_globalAuthLock)
+        {
+            if (now - _globalWindowStartUtc > FailureWindow)
+            {
+                _globalFailCount = 0;
+                _globalWindowStartUtc = now;
+            }
+            _globalFailCount++;
+            if (_globalFailCount >= MaxGlobalFailures)
+            {
+                _globalBlockedUntilUtc = now + LockoutDuration;
+                _globalFailCount = 0;
+                globalLocked = true;
+            }
+        }
+
+        return ipLocked || globalLocked;
+    }
+
     private async Task HandleAuthAsync(ClientSession client, JsonElement root)
     {
         string deviceId = GetString(root, "deviceId", "");
@@ -542,8 +656,16 @@ public sealed class HostServer : IDisposable
         if (_noPin || client.Authenticated)
         {
             client.Authenticated = true;
-            string token = _config.GetOrIssueDeviceToken(deviceId, deviceName);
+            string token = _config.IssueFreshDeviceToken(deviceId, deviceName);
             client.EnqueueText(JsonSerializer.Serialize(new { type = "auth-ok", token, deviceToken = token, transport = client.Transport }));
+            return;
+        }
+
+        if (IsAuthRateLimited(client.RemoteIp, out string lockReason))
+        {
+            await client.SendTextImmediateAndCloseAsync(
+                JsonSerializer.Serialize(new { type = "auth-fail", msg = lockReason }),
+                WebSocketCloseStatus.PolicyViolation);
             return;
         }
 
@@ -552,6 +674,7 @@ public sealed class HostServer : IDisposable
         {
             client.Authenticated = true;
             client.FailedAuthAttempts = 0;
+            ClearIpAuthFailures(client.RemoteIp);
             client.EnqueueText(JsonSerializer.Serialize(new { type = "auth-ok", token = providedToken, deviceToken = providedToken, transport = client.Transport }));
             HostLog.Info($"[Auth] Mentett eszköz hitelesítve ({deviceName}).");
             return;
@@ -562,17 +685,21 @@ public sealed class HostServer : IDisposable
         {
             client.Authenticated = true;
             client.FailedAuthAttempts = 0;
-            string issued = _config.GetOrIssueDeviceToken(deviceId, deviceName);
+            ClearIpAuthFailures(client.RemoteIp);
+            string issued = _config.IssueFreshDeviceToken(deviceId, deviceName);
             client.EnqueueText(JsonSerializer.Serialize(new { type = "auth-ok", token = issued, deviceToken = issued, transport = client.Transport }));
             HostLog.Info($"[Auth] PIN elfogadva, eszköz mentve ({deviceName}).");
             return;
         }
 
         client.FailedAuthAttempts++;
-        HostLog.Error($"[Auth] Hibás PIN/token próbálkozás ({client.FailedAuthAttempts}/5).");
-        if (client.FailedAuthAttempts >= 5)
+        bool rateLocked = RecordAuthFailure(client.RemoteIp);
+        HostLog.Error($"[Auth] Hibás PIN/token próbálkozás ({client.RemoteIp}, {client.FailedAuthAttempts}/5).");
+        if (client.FailedAuthAttempts >= 5 || rateLocked)
         {
-            await client.SendTextImmediateAndCloseAsync("{\"type\":\"auth-fail\",\"msg\":\"Hibás PIN (túl sok próbálkozás)\"}", WebSocketCloseStatus.PolicyViolation);
+            await client.SendTextImmediateAndCloseAsync(
+                "{\"type\":\"auth-fail\",\"msg\":\"Hibás PIN (túl sok próbálkozás)\"}",
+                WebSocketCloseStatus.PolicyViolation);
         }
         else
         {
@@ -807,8 +934,12 @@ internal sealed class ClientSession : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _writerTask;
     private int _closed;
+    private int _closingWithReason;
+    private string? _pendingCloseText;
+    private WebSocketCloseStatus _pendingCloseStatus;
 
     public string Transport { get; }
+    public string RemoteIp { get; }
     public volatile string Role = "";
     public volatile bool WantsVideo;
     public volatile bool Authenticated;
@@ -821,10 +952,11 @@ internal sealed class ClientSession : IDisposable
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
-    public ClientSession(WebSocket ws, string transport, bool preAuthenticated, Action onVideoDrop)
+    public ClientSession(WebSocket ws, string transport, string remoteIp, bool preAuthenticated, Action onVideoDrop)
     {
         _ws = ws;
         Transport = transport;
+        RemoteIp = remoteIp;
         Authenticated = preAuthenticated;
         _onVideoDrop = onVideoDrop;
         _controlChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
@@ -837,7 +969,7 @@ internal sealed class ClientSession : IDisposable
 
     public void EnqueueText(string text)
     {
-        if (IsClosed) return;
+        if (IsClosed || Volatile.Read(ref _closingWithReason) != 0) return;
         if (_controlChannel.Writer.TryWrite(Encoding.UTF8.GetBytes(text)))
         {
             try { _signal.Release(); } catch { }
@@ -846,45 +978,55 @@ internal sealed class ClientSession : IDisposable
 
     public void EnqueueVideo(byte[] packet, bool isKeyframe)
     {
-        if (IsClosed) return;
+        if (IsClosed || Volatile.Read(ref _closingWithReason) != 0) return;
         bool dropped = false;
         lock (_videoQueueLock)
         {
             if (_videoQueue.Count >= MaxVideoQueue)
             {
                 dropped = true;
-                // Drop oldest non-keyframe first to preserve IDR continuity
-                LinkedListNode<VideoItem>? node = _videoQueue.First;
-                LinkedListNode<VideoItem>? toDrop = null;
-                while (node != null)
+                if (isKeyframe)
                 {
-                    if (!node.Value.IsKeyframe) { toDrop = node; break; }
-                    node = node.Next;
+                    // Fresh IDR replaces stale buffered frames immediately.
+                    _videoQueue.Clear();
+                    _videoQueue.AddLast(new VideoItem { Data = packet, IsKeyframe = true });
                 }
-                if (toDrop != null) _videoQueue.Remove(toDrop);
-                else if (_videoQueue.First != null) _videoQueue.RemoveFirst();
+                else
+                {
+                    // Never drop an earlier P-frame while keeping later dependent P-frames:
+                    // purge all trailing non-keyframes after the last queued IDR, and drop
+                    // this P-frame too while requesting a fresh IDR.
+                    LinkedListNode<VideoItem>? lastIdr = _videoQueue.Last;
+                    while (lastIdr != null && !lastIdr.Value.IsKeyframe)
+                    {
+                        LinkedListNode<VideoItem>? prev = lastIdr.Previous;
+                        _videoQueue.Remove(lastIdr);
+                        lastIdr = prev;
+                    }
+                }
             }
-            _videoQueue.AddLast(new VideoItem { Data = packet, IsKeyframe = isKeyframe });
+            else
+            {
+                _videoQueue.AddLast(new VideoItem { Data = packet, IsKeyframe = isKeyframe });
+            }
         }
 
         if (dropped) _onVideoDrop();
         try { _signal.Release(); } catch { }
     }
 
+    /// <summary>
+    /// Routes final text + WebSocket close frame strictly through the single WriterLoopAsync
+    /// so WebSocket.SendAsync / CloseAsync are never called concurrently.
+    /// </summary>
     public async Task SendTextImmediateAndCloseAsync(string text, WebSocketCloseStatus status)
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
-        _cts.Cancel();
-        try
-        {
-            using var closeCts = new CancellationTokenSource(1500);
-            if (_ws.State == WebSocketState.Open)
-            {
-                await _ws.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, closeCts.Token);
-                await _ws.CloseAsync(status, "Closed", closeCts.Token);
-            }
-        }
-        catch { }
+        if (Interlocked.Exchange(ref _closingWithReason, 1) != 0) return;
+        _pendingCloseText = text;
+        _pendingCloseStatus = status;
+        try { _signal.Release(); } catch { }
+        try { await _writerTask.WaitAsync(TimeSpan.FromMilliseconds(1500)); } catch { }
+        Interlocked.Exchange(ref _closed, 1);
     }
 
     private async Task WriterLoopAsync()
@@ -901,6 +1043,22 @@ internal sealed class ClientSession : IDisposable
                     using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     sendCts.CancelAfter(3000);
                     await _ws.SendAsync(ctrl, WebSocketMessageType.Text, true, sendCts.Token);
+                }
+
+                if (Volatile.Read(ref _closingWithReason) != 0)
+                {
+                    using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    closeCts.CancelAfter(1500);
+                    if (!string.IsNullOrEmpty(_pendingCloseText) && _ws.State == WebSocketState.Open)
+                    {
+                        await _ws.SendAsync(Encoding.UTF8.GetBytes(_pendingCloseText), WebSocketMessageType.Text, true, closeCts.Token);
+                    }
+                    if (_ws.State == WebSocketState.Open)
+                    {
+                        await _ws.CloseAsync(_pendingCloseStatus, "Closed", closeCts.Token);
+                    }
+                    Interlocked.Exchange(ref _closed, 1);
+                    break;
                 }
 
                 byte[]? videoBytes = null;

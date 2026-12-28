@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace iPadTollHost;
 
-public static class BonjourAdvertiser
+public static unsafe class BonjourAdvertiser
 {
     private const uint DNS_QUERY_REQUEST_VERSION1 = 1;
     private const uint DNS_REQUEST_PENDING = 9506;
@@ -45,18 +45,19 @@ public static class BonjourAdvertiser
     private static extern void DnsServiceFreeInstance(IntPtr pInstance);
 
     [DllImport("dnsapi.dll")]
-    private static extern uint DnsServiceRegister(ref DNS_SERVICE_REGISTER_REQUEST pRequest, ref DNS_SERVICE_CANCEL pCancel);
+    private static extern uint DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST* pRequest, DNS_SERVICE_CANCEL* pCancel);
 
     [DllImport("dnsapi.dll")]
-    private static extern uint DnsServiceDeRegister(ref DNS_SERVICE_REGISTER_REQUEST pRequest, ref DNS_SERVICE_CANCEL pCancel);
+    private static extern uint DnsServiceDeRegister(DNS_SERVICE_REGISTER_REQUEST* pRequest, DNS_SERVICE_CANCEL* pCancel);
 
     private static readonly object _sync = new();
     private static bool _registered;
     private static IntPtr _serviceInstance = IntPtr.Zero;
-    private static DNS_SERVICE_REGISTER_REQUEST _req;
-    private static DNS_SERVICE_CANCEL _cancel;
+    private static DNS_SERVICE_REGISTER_REQUEST* _reqPtr;
+    private static DNS_SERVICE_CANCEL* _cancelPtr;
     private static DNS_SERVICE_REGISTER_COMPLETE? _regCb;
     private static DNS_SERVICE_REGISTER_COMPLETE? _deregCb;
+    private static readonly ManualResetEventSlim _deregDone = new(true);
 
     public static string? ActiveServiceName { get; private set; }
 
@@ -64,7 +65,10 @@ public static class BonjourAdvertiser
     {
         try
         {
-            if (instance != IntPtr.Zero) DnsServiceFreeInstance(instance);
+            if (instance != IntPtr.Zero && instance != _serviceInstance)
+            {
+                DnsServiceFreeInstance(instance);
+            }
         }
         catch { }
     }
@@ -73,9 +77,16 @@ public static class BonjourAdvertiser
     {
         try
         {
-            if (instance != IntPtr.Zero) DnsServiceFreeInstance(instance);
+            if (instance != IntPtr.Zero && instance != _serviceInstance)
+            {
+                DnsServiceFreeInstance(instance);
+            }
         }
         catch { }
+        finally
+        {
+            _deregDone.Set();
+        }
     }
 
     public static void Start(int port)
@@ -97,7 +108,9 @@ public static class BonjourAdvertiser
                 _regCb = OnRegisterComplete;
                 _deregCb = OnDeRegisterComplete;
 
-                _req = new DNS_SERVICE_REGISTER_REQUEST
+                _reqPtr = (DNS_SERVICE_REGISTER_REQUEST*)Marshal.AllocHGlobal(sizeof(DNS_SERVICE_REGISTER_REQUEST));
+                _cancelPtr = (DNS_SERVICE_CANCEL*)Marshal.AllocHGlobal(sizeof(DNS_SERVICE_CANCEL));
+                *_reqPtr = new DNS_SERVICE_REGISTER_REQUEST
                 {
                     Version = DNS_QUERY_REQUEST_VERSION1,
                     InterfaceIndex = 0,
@@ -107,9 +120,9 @@ public static class BonjourAdvertiser
                     hCredentials = IntPtr.Zero,
                     unicastEnabled = 0
                 };
-                _cancel = new DNS_SERVICE_CANCEL();
+                *_cancelPtr = default;
 
-                uint status = DnsServiceRegister(ref _req, ref _cancel);
+                uint status = DnsServiceRegister(_reqPtr, _cancelPtr);
                 if (status == 0 || status == DNS_REQUEST_PENDING)
                 {
                     _registered = true;
@@ -118,17 +131,12 @@ public static class BonjourAdvertiser
                 }
                 else
                 {
-                    DnsServiceFreeInstance(_serviceInstance);
-                    _serviceInstance = IntPtr.Zero;
+                    FreeNativeBuffersLocked();
                 }
             }
             catch
             {
-                if (_serviceInstance != IntPtr.Zero)
-                {
-                    try { DnsServiceFreeInstance(_serviceInstance); } catch { }
-                    _serviceInstance = IntPtr.Zero;
-                }
+                FreeNativeBuffersLocked();
             }
         }
     }
@@ -142,15 +150,43 @@ public static class BonjourAdvertiser
             ActiveServiceName = null;
             try
             {
-                var deregReq = _req;
-                if (_deregCb != null)
+                if (_reqPtr != null && _deregCb != null)
                 {
+                    _deregDone.Reset();
+                    var deregReq = *_reqPtr;
                     deregReq.pRegisterCompletionCallback = Marshal.GetFunctionPointerForDelegate(_deregCb);
+                    DNS_SERVICE_CANCEL cancel = default;
+                    uint st = DnsServiceDeRegister(&deregReq, &cancel);
+                    if (st == DNS_REQUEST_PENDING)
+                    {
+                        _deregDone.Wait(500);
+                    }
                 }
-                var cancel = new DNS_SERVICE_CANCEL();
-                DnsServiceDeRegister(ref deregReq, ref cancel);
             }
             catch { }
+            finally
+            {
+                FreeNativeBuffersLocked();
+            }
+        }
+    }
+
+    private static void FreeNativeBuffersLocked()
+    {
+        if (_serviceInstance != IntPtr.Zero)
+        {
+            try { DnsServiceFreeInstance(_serviceInstance); } catch { }
+            _serviceInstance = IntPtr.Zero;
+        }
+        if (_reqPtr != null)
+        {
+            Marshal.FreeHGlobal((IntPtr)_reqPtr);
+            _reqPtr = null;
+        }
+        if (_cancelPtr != null)
+        {
+            Marshal.FreeHGlobal((IntPtr)_cancelPtr);
+            _cancelPtr = null;
         }
     }
 }

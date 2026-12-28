@@ -33,13 +33,18 @@ struct ContentView: View {
     @StateObject private var usbManager = UsbListenerManager()
     @StateObject private var savedPCStore = SavedPCStore()
     @StateObject private var expressKeyStore = ExpressKeyStore()
+    @StateObject private var pieMenuStore = PieMenuStore()
     @StateObject private var profileStore = ProfileStore()
 
     @State private var connected = false
     @State private var activeTransport: ConnectionTransport = .wifi
     @State private var activeToken: String = ""
     @State private var connectError: String? = nil
+    @State private var bonjourNeedsQrPrompt = false
+    @State private var showAdvancedConnection = false
     @State private var showQRScanner = false
+    @State private var renameTargetPC: SavedPC? = nil
+    @State private var renamePCText: String = ""
 
     @State private var videoAspect: CGFloat = 16.0 / 9.0
     @State private var statusText = "Nincs csatlakoztatva"
@@ -50,6 +55,7 @@ struct ContentView: View {
     @State private var cropRect: CropRect = .full
     @State private var stageSize: CGSize = UIScreen.main.bounds.size
     @State private var virtualDisplayActive = false
+    @State private var virtualDisplayFeedback: String? = nil
     @State private var userLockedCrop = false
 
     @State private var showHud = false
@@ -62,7 +68,6 @@ struct ContentView: View {
     @State private var showPieMenu = false
     @State private var pieMenuOrigin: CGPoint = .zero
     @State private var showCropOverlay = false
-    @State private var showKeyEditor = false
     @State private var newProfileName = ""
     @State private var copyKeysOnCreate = true
     @State private var profileNotice: String? = nil
@@ -97,7 +102,7 @@ struct ContentView: View {
         profileStore.contains(resolvedProfileId)
     }
     private var blenderMode: BlenderWorkspaceMode { BlenderWorkspaceMode(rawValue: blenderModeRaw) ?? .sculpt }
-    private var pressureMode: PressureMode { PressureMode(rawValue: pressureModeRaw) ?? .auto }
+    private var pressureMode: PressureMode { PressureMode.migrated(from: pressureModeRaw) }
     private var fingerGestureMode: FingerGestureMode {
         if fingerGestureRaw == "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)" {
             return .blenderViewport
@@ -112,6 +117,10 @@ struct ContentView: View {
         Int(pcPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 8080
     }
 
+    private var shouldShowStatusPill: Bool {
+        statusText != "Wacom Mód Aktív" && statusText != "USB-C Wacom Mód Aktív"
+    }
+
     var body: some View {
         Group {
             if !connected {
@@ -123,6 +132,9 @@ struct ContentView: View {
         .onAppear {
             if !profileStore.isKnown(appProfileRaw) {
                 appProfileRaw = AppProfile.blender.rawValue
+            }
+            if pressureModeRaw == "Mindig bekapcsolva" {
+                pressureModeRaw = PressureMode.auto.rawValue
             }
             if fingerGestureRaw == "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)" {
                 fingerGestureRaw = FingerGestureMode.blenderViewport.rawValue
@@ -151,10 +163,13 @@ struct ContentView: View {
             if phase != .active {
                 releaseModifiersAndInputs()
                 UIApplication.shared.isIdleTimerDisabled = false
-            } else if connected {
-                UIApplication.shared.isIdleTimerDisabled = true
-                videoRef?.handleForegroundResume()
-                overlayRef?.handleForegroundResume()
+            } else {
+                usbManager.startListening()
+                if connected {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                    videoRef?.handleForegroundResume()
+                    overlayRef?.handleForegroundResume()
+                }
             }
         }
         .sheet(isPresented: $showQRScanner) {
@@ -168,13 +183,26 @@ struct ContentView: View {
                 }
             )
         }
+        .alert("Mentett PC átnevezése", isPresented: Binding(
+            get: { renameTargetPC != nil },
+            set: { if !$0 { renameTargetPC = nil } }
+        )) {
+            TextField("PC neve", text: $renamePCText)
+            Button("Mentés") {
+                if let pc = renameTargetPC {
+                    savedPCStore.rename(host: pc.host, port: pc.port, newName: renamePCText)
+                }
+                renameTargetPC = nil
+            }
+            Button("Mégse", role: .cancel) {
+                renameTargetPC = nil
+            }
+        }
     }
 
     private func configureUsbCallbacks() {
         usbManager.onUsbStateChanged = { isUsb in
             if isUsb {
-                // A kábel csak felajánlja az USB-C módot. A csatlakozóképernyőn
-                // a webcím melletti gombbal lehet belépni, Wi-Fi közben nem váltunk át magunktól.
                 if !connected {
                     connectError = nil
                 }
@@ -182,15 +210,6 @@ struct ContentView: View {
                 disconnectAndResetSession()
                 statusText = "USB-C bontva"
             }
-        }
-        usbManager.onBinaryFrame = { data in
-            guard connected, activeTransport == .usb else { return }
-            videoRef?.ingestExternalBinaryPacket(data)
-        }
-        usbManager.onTextMessage = { text in
-            guard connected, activeTransport == .usb else { return }
-            videoRef?.ingestExternalControlMessage(text)
-            overlayRef?.ingestExternalControlMessage(text)
         }
     }
 
@@ -203,10 +222,10 @@ struct ContentView: View {
                     .font(.system(size: 44))
                     .foregroundColor(.cyan)
 
-                Text("iPad Toll v2.1.2 — Wacom / Astropad Mód")
+                Text("iPad Toll v2.1.3 — Wacom / Astropad Mód")
                     .font(.title.bold())
 
-                Text("TLS 1.3 QR Párosítás · USB-C (<1 ms) · HEVC/H.264 · 240Hz Bináris Toll · Pie Menü · Numpad")
+                Text("Alacsony késleltetésű kijelző és 240Hz Apple Pencil rajztábla")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -247,7 +266,7 @@ struct ContentView: View {
                                                 Image(systemName: pc.useTLS ? "lock.shield.fill" : "desktopcomputer")
                                                     .foregroundColor(pc.useTLS ? .green : .cyan)
                                                 VStack(alignment: .leading, spacing: 2) {
-                                                    Text(pc.name)
+                                                    Text(pc.displayTitle)
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundColor(.primary)
                                                     Text("\(pc.host):\(pc.port)" + (pc.token.isEmpty ? "" : " · Mentett"))
@@ -258,14 +277,31 @@ struct ContentView: View {
                                         }
                                         .buttonStyle(.plain)
 
-                                        Button {
-                                            savedPCStore.remove(pc)
+                                        Menu {
+                                            Button {
+                                                renameTargetPC = pc
+                                                renamePCText = pc.displayTitle
+                                            } label: {
+                                                Label("Átnevezés", systemImage: "pencil")
+                                            }
+                                            if !pc.token.isEmpty || !pc.pin.isEmpty {
+                                                Button {
+                                                    savedPCStore.clearToken(host: pc.host, port: pc.port, clearPin: true)
+                                                } label: {
+                                                    Label("PIN és token törlése", systemImage: "key.slash")
+                                                }
+                                            }
+                                            Divider()
+                                            Button(role: .destructive) {
+                                                savedPCStore.remove(pc)
+                                            } label: {
+                                                Label("Eltávolítás", systemImage: "trash")
+                                            }
                                         } label: {
-                                            Image(systemName: "xmark.circle.fill")
+                                            Image(systemName: "ellipsis.circle")
                                                 .font(.caption)
                                                 .foregroundColor(.secondary)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 8)
@@ -280,7 +316,7 @@ struct ContentView: View {
                     }
                     .padding(12)
                     .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
-                    .frame(maxWidth: 484)
+                    .frame(maxWidth: 520)
                 }
 
                 // Bonjour / mDNS Discovered PCs
@@ -304,25 +340,18 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    .frame(maxWidth: 460)
 
                     if bonjourBrowser.discoveredPCs.isEmpty {
                         Text(bonjourBrowser.browseMessage ?? "Keresés a helyi hálózaton (_ipadtoll._tcp)...")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                            .frame(maxWidth: 460, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 10) {
                                 ForEach(bonjourBrowser.discoveredPCs) { pc in
                                     Button {
-                                        pcHost = pc.host
-                                        pcPort = String(pc.port)
-                                        if pcUseTLS && TLSPinning.normalize(pcFingerprint).isEmpty {
-                                            connectError = "TLS 1.3 párosításhoz olvasd be a Windows QR-kódját!"
-                                        } else {
-                                            connectError = nil
-                                        }
+                                        handleBonjourTap(pc)
                                     } label: {
                                         HStack(spacing: 8) {
                                             Image(systemName: "desktopcomputer")
@@ -352,55 +381,82 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        .frame(maxWidth: 460)
+                    }
+
+                    if bonjourNeedsQrPrompt {
+                        Button {
+                            showQRScanner = true
+                        } label: {
+                            Label("QR-kód beolvasása ehhez a PC-hez", systemImage: "qrcode.viewfinder")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
                     }
                 }
                 .padding(12)
                 .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: 484)
+                .frame(maxWidth: 520)
 
-                // Manual IP, Port, PIN & TLS Entry
+                // Manual IP, Port, PIN & Collapsible Advanced TLS
                 VStack(spacing: 10) {
                     HStack(alignment: .center, spacing: 10) {
-                        TextField("PC webcím / IP (pl. 192.168.1.50)", text: $pcHost)
+                        TextField("PC IP cím (pl. 192.168.1.50)", text: $pcHost)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numbersAndPunctuation)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(minWidth: 180, maxWidth: 230)
-                            .onChange(of: pcHost) { _ in connectError = nil }
+                            .frame(minWidth: 190, maxWidth: 260)
+                            .onChange(of: pcHost) { _ in
+                                connectError = nil
+                                bonjourNeedsQrPrompt = false
+                            }
 
                         TextField("Port", text: $pcPort)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numberPad)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(width: 72)
-                            .onChange(of: pcPort) { _ in connectError = nil }
+                            .frame(width: 78)
+                            .onChange(of: pcPort) { _ in
+                                connectError = nil
+                                bonjourNeedsQrPrompt = false
+                            }
 
                         TextField("6 jegyű PIN", text: $pcPin)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numberPad)
                             .autocorrectionDisabled(true)
                             .textInputAutocapitalization(.never)
-                            .frame(width: 108)
+                            .frame(width: 122)
                             .onChange(of: pcPin) { _ in connectError = nil }
-
-                        usbAddressButton
                     }
 
-                    HStack(spacing: 12) {
-                        Toggle("TLS 1.3 titkosítás (wss://)", isOn: $pcUseTLS)
-                            .toggleStyle(.switch)
-                            .font(.caption)
-                            .frame(maxWidth: 260)
+                    DisclosureGroup("Haladó beállítások", isExpanded: $showAdvancedConnection) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("TLS 1.3 titkosítás (wss://)", isOn: $pcUseTLS)
+                                .toggleStyle(.switch)
+                                .font(.caption)
 
-                        if pcUseTLS {
-                            Text(pcFingerprint.isEmpty ? "Nincs ujjlenyomat (olvass QR-t)" : "SHA-256: \(pcFingerprint.prefix(12))…")
-                                .font(.caption2.monospaced())
-                                .foregroundColor(pcFingerprint.isEmpty ? .orange : .green)
+                            if pcUseTLS {
+                                HStack {
+                                    Text(pcFingerprint.isEmpty
+                                         ? "Nincs ujjlenyomat (olvass be QR-kódot)"
+                                         : "SHA-256: \(pcFingerprint.prefix(16))…")
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(pcFingerprint.isEmpty ? .orange : .green)
+                                    Spacer()
+                                }
+                            }
                         }
+                        .padding(.top, 6)
                     }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
 
                     if let err = connectError {
                         HStack(spacing: 6) {
@@ -412,11 +468,12 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                     }
                 }
-                .frame(maxWidth: 620)
+                .frame(maxWidth: 520)
 
+                // Unified USB-C Connection Card
                 usbConnectCard
 
-                Button("Csatlakozás") {
+                Button("Csatlakozás Wi-Fi-n") {
                     validateAndConnectWifi()
                 }
                 .buttonStyle(.borderedProminent)
@@ -427,56 +484,39 @@ struct ContentView: View {
         }
     }
 
-    private var usbAddressButton: some View {
-        Button {
-            connectOverUsb()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "cable.connector.horizontal")
-                Text("USB-C")
-                    .font(.subheadline.weight(.semibold))
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(
-                (usbManager.isUsbConnected ? Color.green : Color.cyan).opacity(usbManager.isUsbConnected ? 0.9 : 0.55),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("USB-C csatlakozás")
-    }
-
     private var usbConnectCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "cable.connector.horizontal")
-                    .foregroundColor(usbManager.isUsbConnected ? .green : .cyan)
-                Text("USB-C a webcím mellett")
+        HStack(spacing: 12) {
+            Image(systemName: "cable.connector.horizontal")
+                .font(.title3)
+                .foregroundColor(usbManager.isUsbConnected ? .green : .secondary)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("USB-C vezetékes mód (<1 ms)")
                     .font(.subheadline.weight(.semibold))
-                Spacer()
                 Text(usbStatusLabel)
-                    .font(.caption.monospaced())
+                    .font(.caption)
                     .foregroundColor(usbManager.isUsbConnected ? .green : .secondary)
             }
 
-            Text("1. A PC-n fusson az iPadTollPortable.exe, és legyen telepítve az Apple Devices vagy az iTunes.")
-            Text("2. Dugd össze az iPadet és a PC-t USB-C kábellel.")
-            Text("3. Az iPaden fogadd el: „Megbízol ebben a számítógépben?”")
-            Text("4. A webcím mellett koppints az USB-C gombra. PIN és Wi-Fi nem kell.")
+            Spacer()
+
+            Button(usbManager.isUsbConnected ? "Csatlakozás" : "Várakozás") {
+                connectOverUsb()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(usbManager.isUsbConnected ? .green : .gray)
+            .disabled(!usbManager.isUsbConnected)
+            .opacity(usbManager.isUsbConnected ? 1.0 : 0.55)
         }
-        .font(.caption)
-        .foregroundColor(.secondary)
         .padding(12)
-        .frame(maxWidth: 620, alignment: .leading)
+        .frame(maxWidth: 520)
         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var usbStatusLabel: String {
-        if usbManager.isUsbConnected { return "Csatlakozva" }
+        if usbManager.isUsbConnected { return "PC észlelve · PIN és Wi-Fi nélkül" }
         if let err = usbManager.listenError { return err }
-        if usbManager.isListening { return "Kábelre vár" }
+        if usbManager.isListening { return "Dugd be a kábelt (PC-n fusson az app)" }
         return "Indítás..."
     }
 
@@ -518,7 +558,7 @@ struct ContentView: View {
                         showHud = true
                         statusText = "Hibás PIN / TLS: \(msg)"
                         connectError = "Hitelesítési hiba: \(msg)"
-                        savedPCStore.clearToken(host: pcHost, port: activePortInt)
+                        savedPCStore.clearToken(host: pcHost, port: activePortInt, clearPin: true)
                         activeToken = ""
                     },
                     onTokenReceived: { tok in
@@ -601,7 +641,7 @@ struct ContentView: View {
                         showHud = true
                         statusText = "Hibás PIN / TLS: \(msg)"
                         connectError = "Hitelesítési hiba: \(msg)"
-                        savedPCStore.clearToken(host: pcHost, port: activePortInt)
+                        savedPCStore.clearToken(host: pcHost, port: activePortInt, clearPin: true)
                         activeToken = ""
                     },
                     onTokenReceived: { tok in
@@ -617,7 +657,7 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                // Zen Mode restore pill OR Full HUD + Diagnostic + Top ExpressKeys
+                // Zen Mode restore pill OR HUD + Diagnostic + Top ExpressKeys
                 if zenMode {
                     VStack {
                         HStack {
@@ -648,14 +688,14 @@ struct ContentView: View {
                                 Button {
                                     showHud = true
                                 } label: {
-                                    Label("HUD", systemImage: "menubar.rectangle")
+                                    Label("HUD +", systemImage: "menubar.rectangle")
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(.ultraThinMaterial, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
-                                .opacity(0.72)
+                                .opacity(0.75)
                                 Spacer()
                             }
                         }
@@ -689,7 +729,7 @@ struct ContentView: View {
                     }
                 }
 
-                // Floating Blender Numpad & Unicode Keyboard
+                // Floating Blender Numpad & QWERTY Keyboard
                 if showNumpad {
                     FloatingNumpadView(
                         onKeyCombo: { overlayRef?.sendKeyCombo($0) },
@@ -698,14 +738,16 @@ struct ContentView: View {
                     )
                 }
 
-                // 8-Slice Radial Pie Menu
+                // Dynamic 8-Slice Radial Pie Menu
                 if showPieMenu {
                     RadialPieMenuView(
+                        slices: pieMenuStore.slices(forProfileId: resolvedProfileId, blenderMode: blenderMode),
+                        activeBuiltIns: activePieBuiltIns,
                         center: pieMenuOrigin,
                         containerSize: geo.size,
-                        onSelect: { item in
+                        onSelect: { slice in
                             showPieMenu = false
-                            executePieMenuItem(item)
+                            executePieSlice(slice)
                         },
                         onDismiss: {
                             showPieMenu = false
@@ -717,6 +759,10 @@ struct ContentView: View {
                 if showCropOverlay {
                     RegionCropOverlayView(
                         initialCrop: cropRect,
+                        videoAspect: videoAspect,
+                        videoFillsScreen: autoIpadFill,
+                        zoomScale: zoomScale,
+                        panOffset: panOffset,
                         onApply: { nextCrop in
                             userLockedCrop = true
                             cropRect = nextCrop
@@ -741,27 +787,40 @@ struct ContentView: View {
             settingsSheet
                 .interactiveDismissDisabled(settingsSheetLocked)
         }
-        .sheet(isPresented: $showKeyEditor) {
-            ExpressKeyEditorSheet(
-                profileId: resolvedProfileId,
-                profileTitle: activeProfileTitle,
-                blenderMode: blenderMode,
-                store: expressKeyStore,
-                onClose: { showKeyEditor = false }
-            )
+    }
+
+    private var activePieBuiltIns: Set<PieBuiltInAction> {
+        var set = Set<PieBuiltInAction>()
+        if showNumpad { set.insert(.toggleNumpad) }
+        if zenMode { set.insert(.toggleZen) }
+        if fingerLocked { set.insert(.toggleFingerLock) }
+        if toolMode == .eraser { set.insert(.toggleEraser) }
+        if toolMode == .middleMouse { set.insert(.toggleOrbit) }
+        if showQuickKeys { set.insert(.toggleQuickKeys) }
+        if !cropRect.isFull { set.insert(.openCrop) }
+        return set
+    }
+
+    private var quickKeysDockIcon: String {
+        switch menuDock {
+        case .left: return "sidebar.left"
+        case .right: return "sidebar.right"
+        case .top: return "rectangle.tophalf.inset.filled"
+        case .bottom: return "rectangle.bottomhalf.inset.filled"
         }
     }
 
     private var topHudBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-            Button("HUD") {
-                showHud = false
-            }
-            .buttonStyle(.bordered)
-            .fixedSize()
+            HStack(spacing: 6) {
+                Button {
+                    showHud = false
+                } label: {
+                    Label("HUD", systemImage: "menubar.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .fixedSize()
 
-            if showHud {
                 // Transport badge (green USB-C or Wi-Fi/TLS)
                 HStack(spacing: 4) {
                     Image(systemName: activeTransport == .usb ? "cable.connector.horizontal" : (pcUseTLS ? "lock.fill" : "wifi"))
@@ -777,13 +836,15 @@ struct ContentView: View {
                 )
                 .fixedSize()
 
-                Text(statusText)
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial, in: Capsule())
+                if shouldShowStatusPill {
+                    Text(statusText)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
 
                 if telemetry.latencyMs > 0 || telemetry.fps > 0 {
                     let pathPart = telemetry.activePathLabel
@@ -808,7 +869,8 @@ struct ContentView: View {
                 }
 
                 if !cropRect.isFull {
-                    Button("Teljes ↺") {
+                    let isAutoFillOnly = autoIpadFill && !userLockedCrop
+                    Button(isAutoFillOnly ? "Kitöltés ki" : "Teljes ↺") {
                         showFullComputerDisplay()
                     }
                     .buttonStyle(.bordered)
@@ -816,47 +878,38 @@ struct ContentView: View {
                     .fixedSize()
                 }
 
-                Button {
-                    toggleVirtualDisplay()
-                } label: {
-                    Image(systemName: virtualDisplayActive ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
-                }
-                .buttonStyle(.bordered)
-                .tint(virtualDisplayActive ? .cyan : .primary)
-                .fixedSize()
-
                 Picker("Monitor", selection: $selectedMonitor) {
                     ForEach(monitors.indices, id: \.self) { idx in
-                        Text(monitors[idx]).tag(idx)
+                        Text(CropRect.formatMonitorDisplayName(monitors[idx], index: idx)).tag(idx)
                     }
                 }
                 .pickerStyle(.menu)
+                .fixedSize()
+
+                Button {
+                    toggleVirtualDisplay()
+                } label: {
+                    Label("Virt.", systemImage: virtualDisplayActive ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .tint(virtualDisplayActive ? .cyan : .primary)
                 .fixedSize()
 
                 // 1-Tap Finger Lock ("Csak Pencil")
                 Button {
                     fingerLocked.toggle()
                 } label: {
-                    Image(systemName: fingerLocked ? "hand.raised.slash.fill" : "hand.raised")
+                    Label("Ujj-zár", systemImage: fingerLocked ? "hand.raised.slash.fill" : "hand.raised")
                 }
                 .buttonStyle(.bordered)
                 .tint(fingerLocked ? .orange : .primary)
-                .fixedSize()
-
-                // Pie Menu quick trigger
-                Button {
-                    openPieMenu(containerSize: UIScreen.main.bounds.size)
-                } label: {
-                    Image(systemName: "circle.grid.cross")
-                }
-                .buttonStyle(.bordered)
                 .fixedSize()
 
                 // Floating Numpad toggle
                 Button {
                     showNumpad.toggle()
                 } label: {
-                    Image(systemName: "number.square")
+                    Label("Numpad", systemImage: "number.square")
                 }
                 .buttonStyle(.bordered)
                 .tint(showNumpad ? .cyan : .primary)
@@ -866,10 +919,27 @@ struct ContentView: View {
                 Button {
                     showCropOverlay = true
                 } label: {
-                    Image(systemName: "crop")
+                    Label("Kivágás", systemImage: "crop")
                 }
                 .buttonStyle(.bordered)
                 .tint(cropRect.isFull ? .primary : .cyan)
+                .fixedSize()
+
+                Button {
+                    showQuickKeys.toggle()
+                } label: {
+                    Label("Gombok", systemImage: quickKeysDockIcon)
+                }
+                .buttonStyle(.bordered)
+                .tint(showQuickKeys ? .cyan : .primary)
+                .fixedSize()
+
+                Button {
+                    showSettings = true
+                } label: {
+                    Label("Beáll.", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
                 .fixedSize()
 
                 // Zen Mode
@@ -878,23 +948,7 @@ struct ContentView: View {
                         zenMode = true
                     }
                 } label: {
-                    Image(systemName: "eye.slash")
-                }
-                .buttonStyle(.bordered)
-                .fixedSize()
-
-                Button {
-                    showQuickKeys.toggle()
-                } label: {
-                    Image(systemName: "sidebar.left")
-                }
-                .buttonStyle(.bordered)
-                .fixedSize()
-
-                Button {
-                    showSettings = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
+                    Label("Zen mód", systemImage: "eye.slash")
                 }
                 .buttonStyle(.bordered)
                 .fixedSize()
@@ -905,7 +959,6 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .fixedSize()
             }
-        }
         }
         .background(Color.clear)
     }
@@ -955,20 +1008,17 @@ struct ContentView: View {
                 get: { blenderMode },
                 set: { blenderModeRaw = $0.rawValue }
             ),
-            dockPosition: Binding(
-                get: { menuDock },
-                set: { menuDockRaw = $0.rawValue }
-            ),
+            dockPosition: menuDock,
             customKeys: expressKeyStore.keys(forProfileId: resolvedProfileId, blenderMode: blenderMode),
             menuScale: Double(effectiveScale),
+            maxContainerSize: containerSize,
             shiftHeld: $shiftHeld,
             ctrlHeld: $ctrlHeld,
             altHeld: $altHeld,
             onKeyDown: { overlayRef?.sendKeyDown($0) },
             onKeyUp: { overlayRef?.sendKeyUp($0) },
             onKeyCombo: { overlayRef?.sendKeyCombo($0) },
-            onModalAdjust: { overlayRef?.beginModalAdjust(vks: $0) },
-            onWheel: { overlayRef?.sendWheel($0) }
+            onModalAdjust: { overlayRef?.beginModalAdjust(vks: $0) }
         )
     }
 
@@ -1058,11 +1108,31 @@ struct ContentView: View {
                         }
                     }
 
+                    Text(cropRect.isFull
+                         ? "Aktív terület: Teljes kijelző (100%)"
+                         : String(format: "Aktív kivágás: %.0f%% × %.0f%%", cropRect.w * 100, cropRect.h * 100))
+                        .font(.caption.monospaced())
+                        .foregroundColor(cropRect.isFull ? .secondary : .cyan)
+
                     Button(virtualDisplayActive ? "Virtuális iPad kijelző kikapcsolása" : "Virtuális iPad kijelző bekapcsolása") {
                         toggleVirtualDisplay()
                     }
 
-                    Text("A host először a Windows második kijelzőjét használja, ha van. Egyébként megnyit egy iPad felbontású vásznat, amit az iPad önálló rajzmonitorként kap. Húzd a Blender ablakát erre a vászonra.")
+                    HStack {
+                        Text("Virtuális kijelző állapota")
+                        Spacer()
+                        Text(virtualDisplayActive ? "Aktív" : "Inaktív")
+                            .font(.caption.monospaced())
+                            .foregroundColor(virtualDisplayActive ? .green : .secondary)
+                    }
+
+                    if let vMsg = virtualDisplayFeedback, !vMsg.isEmpty {
+                        Text(vMsg)
+                            .font(.caption)
+                            .foregroundColor(.cyan)
+                    }
+
+                    Text("A host először a Windows második kijelzőjét használja, ha van. Egyébként megnyit egy iPad felbontású vásznat, amit az iPad önálló rajzmonitorként kap.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -1118,7 +1188,7 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                 }
 
-                Section("App profil & ExpressKeys") {
+                Section("App profil, ExpressKeys & Pie Menü") {
                     Picker("Alkalmazás profil", selection: $appProfileRaw) {
                         ForEach(AppProfile.allCases) { p in
                             Text(p.rawValue).tag(p.rawValue)
@@ -1128,34 +1198,58 @@ struct ContentView: View {
                         }
                     }
 
-                    TextField("Új egyedi profil neve", text: $newProfileName)
-                    Toggle("Aktuális gombok másolása", isOn: $copyKeysOnCreate)
-                    Button("Egyedi profil készítése") {
-                        createCustomProfile()
-                    }
-                    if let profileNotice {
-                        Text(profileNotice)
-                            .font(.caption)
-                            .foregroundColor(.orange)
+                    if resolvedProfileId == AppProfile.blender.rawValue {
+                        Picker("Blender munkamód", selection: $blenderModeRaw) {
+                            ForEach(BlenderWorkspaceMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
                     }
 
-                    if isCustomProfileSelected {
-                        TextField("Profil átnevezése", text: $renameProfileText)
-                        Button("Név mentése") {
-                            renameSelectedCustomProfile()
-                        }
-                        Button("Egyedi profil törlése", role: .destructive) {
-                            profilePendingDelete = profileStore.profiles.first { $0.id == resolvedProfileId }
-                        }
-                    }
-
-                    Button {
-                        showSettings = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            showKeyEditor = true
-                        }
+                    NavigationLink {
+                        ExpressKeyEditorView(
+                            profileId: resolvedProfileId,
+                            profileTitle: activeProfileTitle,
+                            blenderMode: blenderMode,
+                            store: expressKeyStore
+                        )
                     } label: {
-                        Label("ExpressKeys gombok testreszabása...", systemImage: "slider.horizontal.below.rectangle")
+                        Label("ExpressKeys gombok szerkesztése", systemImage: "slider.horizontal.below.rectangle")
+                    }
+
+                    NavigationLink {
+                        PieMenuEditorView(
+                            profileId: resolvedProfileId,
+                            profileTitle: activeProfileTitle,
+                            blenderMode: blenderMode,
+                            store: pieMenuStore
+                        )
+                    } label: {
+                        Label("Pie Menü testreszabása (8 szelet)", systemImage: "circle.grid.cross")
+                    }
+
+                    DisclosureGroup("Egyedi profilok kezelése") {
+                        TextField("Új egyedi profil neve", text: $newProfileName)
+                        Toggle("Aktuális gombok másolása", isOn: $copyKeysOnCreate)
+                        Button("Egyedi profil készítése") {
+                            createCustomProfile()
+                        }
+                        if let profileNotice {
+                            Text(profileNotice)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+
+                        if isCustomProfileSelected {
+                            TextField("Profil átnevezése", text: $renameProfileText)
+                            Button("Név mentése") {
+                                renameSelectedCustomProfile()
+                            }
+                            Button("Egyedi profil törlése", role: .destructive) {
+                                profilePendingDelete = profileStore.profiles.first { $0.id == resolvedProfileId }
+                            }
+                        }
                     }
 
                     Picker("ExpressKeys helye", selection: $menuDockRaw) {
@@ -1178,20 +1272,25 @@ struct ContentView: View {
                 }
 
                 Section("Aktív kézmozdulatok") {
-                    if fingerGestureMode == .blenderViewport {
-                        if allowFingerDraw {
-                            Text("1 ujj húzás: Rajzolás / kattintás (Orbit az ExpressKeys gombbal)")
-                        } else {
-                            Text("1 ujj húzás: Blender Orbit (MMB)")
-                        }
-                        Text("2 ujj csípés: Blender Zoom (egérgörgő a csípés helyén)")
-                        Text("2 ujj húzás: Blender Pan (Shift + MMB)")
+                    if fingerLocked {
+                        Label("Ujj-zár aktív — minden ujjgesztus tiltva", systemImage: "hand.raised.slash.fill")
+                            .foregroundColor(.orange)
                     } else {
-                        Text("2 ujj csípés: Helyi képernyő nagyítás (1x–5x)")
-                        Text("2 ujj húzás: Nagyított nézet mozgatása")
+                        if fingerGestureMode == .blenderViewport {
+                            if allowFingerDraw {
+                                Text("1 ujj húzás: Rajzolás / kattintás (Orbit az ExpressKeys gombbal)")
+                            } else {
+                                Text("1 ujj húzás: Blender Orbit (MMB)")
+                            }
+                            Text("2 ujj csípés: Blender Zoom (egérgörgő a csípés helyén)")
+                            Text("2 ujj húzás: Blender Pan (Shift + MMB)")
+                        } else {
+                            Text("2 ujj csípés: Helyi képernyő nagyítás (1x–5x)")
+                            Text("2 ujj húzás: Nagyított nézet mozgatása")
+                        }
+                        Text("2 ujj koppintás: Visszavonás (Ctrl+Z)")
+                        Text("3 ujj koppintás: Újra (Ctrl+Shift+Z)")
                     }
-                    Text("2 ujj koppintás: Visszavonás (Ctrl+Z)")
-                    Text("3 ujj koppintás: Újra (Ctrl+Shift+Z)")
                 }
             }
             .navigationTitle("Wacom Beállítások")
@@ -1234,6 +1333,8 @@ struct ContentView: View {
                 let sourceId = resolvedProfileId
                 let keys = expressKeyStore.keys(forProfileId: sourceId, blenderMode: blenderMode)
                 expressKeyStore.setKeys(keys, forProfileId: profile.id, blenderMode: blenderMode)
+                let slices = pieMenuStore.slices(forProfileId: sourceId, blenderMode: blenderMode)
+                pieMenuStore.setSlices(slices, forProfileId: profile.id, blenderMode: blenderMode)
             }
             appProfileRaw = profile.id
             newProfileName = ""
@@ -1254,6 +1355,7 @@ struct ContentView: View {
 
     private func deleteCustomProfile(_ profile: CustomAppProfile) {
         expressKeyStore.removeKeys(forProfileId: profile.id)
+        pieMenuStore.removeSlices(forProfileId: profile.id)
         profileStore.delete(id: profile.id)
         if appProfileRaw == profile.id {
             appProfileRaw = AppProfile.blender.rawValue
@@ -1263,11 +1365,38 @@ struct ContentView: View {
 
     // MARK: - Actions & Session Lifecycle
 
+    private func handleBonjourTap(_ pc: DiscoveredPC) {
+        if let saved = savedPCStore.find(host: pc.host, port: pc.port),
+           (!saved.useTLS || !TLSPinning.normalize(saved.fingerprint).isEmpty) {
+            savedPCStore.upsert(
+                name: pc.name,
+                host: saved.host,
+                port: saved.port,
+                pin: saved.pin,
+                fingerprint: saved.fingerprint,
+                useTLS: saved.useTLS,
+                token: saved.token
+            )
+            connectToSavedPC(saved)
+            return
+        }
+
+        pcHost = pc.host
+        pcPort = String(pc.port)
+        connectError = nil
+        bonjourNeedsQrPrompt = pcUseTLS && TLSPinning.normalize(pcFingerprint).isEmpty
+        if !bonjourNeedsQrPrompt {
+            validateAndConnectWifi()
+        }
+    }
+
     private func applyQRPairing(_ payload: QRPairingPayload) {
         let host = payload.ip.trimmingCharacters(in: .whitespacesAndNewlines)
         let pin = (payload.pin ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let fp = TLSPinning.normalize(payload.fp ?? "")
         let tls = payload.tls ?? !fp.isEmpty
+
+        let friendlyName = bonjourBrowser.discoveredPCs.first(where: { $0.host == host })?.name
 
         pcHost = host
         pcPort = String(payload.port)
@@ -1277,10 +1406,11 @@ struct ContentView: View {
         activeToken = savedPCStore.token(for: host, port: payload.port)
         activeTransport = .wifi
         connectError = nil
+        bonjourNeedsQrPrompt = false
         usbManager.disconnectActiveClient()
 
         savedPCStore.upsert(
-            name: host,
+            name: friendlyName,
             host: host,
             port: payload.port,
             pin: pin,
@@ -1302,6 +1432,7 @@ struct ContentView: View {
         activeToken = pc.token
         activeTransport = .wifi
         connectError = nil
+        bonjourNeedsQrPrompt = false
         usbManager.disconnectActiveClient()
         resetTransientSessionState()
         connected = true
@@ -1315,6 +1446,8 @@ struct ContentView: View {
         }
         activeTransport = .usb
         connectError = nil
+        bonjourNeedsQrPrompt = false
+        usbManager.setSessionActive(true)
         resetTransientSessionState()
         statusText = "USB-C csatlakozva"
         connected = true
@@ -1343,9 +1476,11 @@ struct ContentView: View {
             return
         }
         if pcUseTLS && TLSPinning.normalize(pcFingerprint).isEmpty {
-            connectError = "TLS 1.3 módhoz olvasd be a Windows QR-kódját (vagy kapcsold ki a TLS-t debug módhoz)!"
+            connectError = "TLS 1.3 módhoz olvasd be a Windows QR-kódját (vagy kapcsold ki a TLS-t a Haladó beállításokban)!"
             return
         }
+
+        let friendlyName = bonjourBrowser.discoveredPCs.first(where: { $0.host == trimmedHost })?.name
 
         pcHost = trimmedHost
         pcPort = String(portNum)
@@ -1353,10 +1488,11 @@ struct ContentView: View {
         activeToken = savedPCStore.token(for: trimmedHost, port: portNum)
         activeTransport = .wifi
         connectError = nil
+        bonjourNeedsQrPrompt = false
         usbManager.disconnectActiveClient()
 
         savedPCStore.upsert(
-            name: trimmedHost,
+            name: friendlyName,
             host: trimmedHost,
             port: portNum,
             pin: trimmedPin,
@@ -1374,6 +1510,7 @@ struct ContentView: View {
         panOffset = .zero
         telemetry = StreamTelemetry()
         diagnosticNotice = nil
+        virtualDisplayFeedback = nil
         cropRect = .full
         userLockedCrop = false
         virtualDisplayActive = false
@@ -1411,6 +1548,7 @@ struct ContentView: View {
         let bounds = UIScreen.main.nativeBounds
         let width = Int(max(bounds.width, bounds.height).rounded())
         let height = Int(min(bounds.width, bounds.height).rounded())
+        virtualDisplayFeedback = enable ? "Virtuális kijelző indítása..." : "Virtuális kijelző leállítása..."
         videoRef?.requestVirtualDisplay(enable: enable, width: width, height: height)
         if !enable {
             virtualDisplayActive = false
@@ -1431,7 +1569,10 @@ struct ContentView: View {
             }
         }
         if !message.isEmpty {
+            virtualDisplayFeedback = message
             diagnosticNotice = DiagnosticNotice(code: "virtual_display", message: message)
+        } else if monitor >= 0 {
+            virtualDisplayFeedback = enabled ? "Virtuális kijelző aktív (Monitor \(monitor + 1))" : "Virtuális kijelző kikapcsolva"
         }
     }
 
@@ -1444,25 +1585,34 @@ struct ContentView: View {
         showPieMenu = true
     }
 
-    private func executePieMenuItem(_ item: PieMenuItem) {
-        switch item {
-        case .undo:
-            overlayRef?.sendKeyCombo([0x11, 0x5A])
-        case .redo:
-            overlayRef?.sendKeyCombo([0x11, 0x10, 0x5A])
-        case .brushSize:
-            overlayRef?.beginModalAdjust(vks: [0x46])
-        case .brushStrength:
-            overlayRef?.beginModalAdjust(vks: [0x10, 0x46])
-        case .grab:
-            overlayRef?.sendKeyCombo([0x47])
-        case .smooth:
-            overlayRef?.sendKeyCombo([0x53])
-        case .numpad:
-            showNumpad.toggle()
-        case .zen:
-            withAnimation(.easeOut(duration: 0.18)) {
-                zenMode.toggle()
+    private func executePieSlice(_ slice: CustomPieSlice) {
+        switch slice.action {
+        case .keyCombo(let vks):
+            overlayRef?.sendKeyCombo(vks)
+        case .modalAdjust(let vks):
+            overlayRef?.beginModalAdjust(vks: vks)
+        case .builtIn(let action):
+            switch action {
+            case .undo:
+                overlayRef?.sendKeyCombo([0x11, 0x5A])
+            case .redo:
+                overlayRef?.sendKeyCombo([0x11, 0x10, 0x5A])
+            case .toggleNumpad:
+                showNumpad.toggle()
+            case .toggleZen:
+                withAnimation(.easeOut(duration: 0.18)) {
+                    zenMode.toggle()
+                }
+            case .toggleFingerLock:
+                fingerLocked.toggle()
+            case .toggleEraser:
+                toolMode = (toolMode == .eraser) ? .pen : .eraser
+            case .toggleOrbit:
+                toolMode = (toolMode == .middleMouse) ? .pen : .middleMouse
+            case .toggleQuickKeys:
+                showQuickKeys.toggle()
+            case .openCrop:
+                showCropOverlay = true
             }
         }
     }
@@ -1518,6 +1668,7 @@ struct ContentView: View {
 
     private func disconnectAndResetSession() {
         releaseModifiersAndInputs()
+        usbManager.detachViews()
         if activeTransport == .usb {
             usbManager.disconnectActiveClient()
         }
@@ -1525,6 +1676,7 @@ struct ContentView: View {
         panOffset = .zero
         telemetry = StreamTelemetry()
         diagnosticNotice = nil
+        virtualDisplayFeedback = nil
         cropRect = .full
         userLockedCrop = false
         virtualDisplayActive = false
@@ -1749,9 +1901,10 @@ struct ExpressKeysBar: View {
     @Binding var profileId: String
     let customProfiles: [CustomAppProfile]
     @Binding var blenderMode: BlenderWorkspaceMode
-    @Binding var dockPosition: MenuDockPosition
+    let dockPosition: MenuDockPosition
     let customKeys: [CustomExpressKey]
     var menuScale: Double = 1.15
+    var maxContainerSize: CGSize = CGSize(width: 1024, height: 768)
     @Binding var shiftHeld: Bool
     @Binding var ctrlHeld: Bool
     @Binding var altHeld: Bool
@@ -1760,16 +1913,18 @@ struct ExpressKeysBar: View {
     let onKeyUp: (Int) -> Void
     let onKeyCombo: ([Int]) -> Void
     let onModalAdjust: ([Int]) -> Void
-    let onWheel: (Int) -> Void
 
     @State private var lastTriggeredId: String? = nil
     @State private var previousDrawToolMode: PenToolMode = .pen
 
     private var s: CGFloat { CGFloat(menuScale) }
     private var isHorizontal: Bool { dockPosition == .top || dockPosition == .bottom }
+    private var middleMouseLabel: String {
+        profileId == AppProfile.blender.rawValue ? "Orbit" : "MMB"
+    }
 
     private var profileBadgeTitle: String {
-        if profileId == AppProfile.blender.rawValue { return blenderMode.rawValue }
+        if profileId == AppProfile.blender.rawValue { return "Blender · \(blenderMode.rawValue)" }
         if let builtIn = AppProfile(rawValue: profileId) { return builtIn.rawValue }
         return customProfiles.first { $0.id == profileId }?.name ?? "Profil"
     }
@@ -1779,28 +1934,29 @@ struct ExpressKeysBar: View {
             if isHorizontal {
                 VStack(spacing: 5 * s) {
                     HStack(spacing: 5 * s) {
-                        dockAndModeControls
+                        profilePickerControl(maxWidth: 118 * s)
                         toolModeButtons
                         modifierButtons
                     }
-                    HStack(spacing: 5 * s) {
-                        ForEach(customKeys) { item in
-                            customKeyView(item, width: 44 * s)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5 * s) {
+                            ForEach(customKeys) { item in
+                                customKeyView(item, width: 46 * s)
+                            }
                         }
-                        tapButton("Undo", id: "undo", width: 42 * s) { onKeyCombo([0x11, 0x5A]) }
-                        tapButton("Redo", id: "redo", width: 42 * s) { onKeyCombo([0x11, 0x10, 0x5A]) }
-                        tapButton("+", id: "zp", width: 26 * s) { onWheel(120) }
-                        tapButton("-", id: "zm", width: 26 * s) { onWheel(-120) }
                     }
+                    .frame(maxWidth: max(220, maxContainerSize.width - 44))
                 }
                 .padding(6 * s)
-                .fixedSize()
             } else {
+                let reservedHeaderHeight: CGFloat = 178 * s
+                let availableKeysHeight = max(110, maxContainerSize.height - 96 - reservedHeaderHeight)
+                let rows = CGFloat((customKeys.count + 1) / 2)
+                let desiredKeysHeight = rows * (28 * s) + max(0, rows - 1) * (4 * s)
+
                 VStack(spacing: 5 * s) {
-                    HStack(spacing: 4 * s) {
-                        dockAndModeControls
-                    }
-                    .frame(width: 88 * s)
+                    profilePickerControl(maxWidth: 88 * s)
+                        .frame(width: 88 * s)
 
                     LazyVGrid(
                         columns: [
@@ -1818,7 +1974,7 @@ struct ExpressKeysBar: View {
                             toolMode = next
                             previousDrawToolMode = next
                         }
-                        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 42 * s) { down in
+                        holdModeButton(title: middleMouseLabel, icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 42 * s) { down in
                             applyHoldToolMode(.middleMouse, down: down)
                         }
                         holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 42 * s) { down in
@@ -1836,22 +1992,20 @@ struct ExpressKeysBar: View {
 
                     Divider().frame(width: 80 * s)
 
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.fixed(42 * s), spacing: 4 * s),
-                            GridItem(.fixed(42 * s), spacing: 4 * s)
-                        ],
-                        spacing: 4 * s
-                    ) {
-                        ForEach(customKeys) { item in
-                            customKeyView(item, width: 42 * s)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.fixed(42 * s), spacing: 4 * s),
+                                GridItem(.fixed(42 * s), spacing: 4 * s)
+                            ],
+                            spacing: 4 * s
+                        ) {
+                            ForEach(customKeys) { item in
+                                customKeyView(item, width: 42 * s)
+                            }
                         }
-                        tapButton("Undo", id: "undo", width: 42 * s) { onKeyCombo([0x11, 0x5A]) }
-                        tapButton("Redo", id: "redo", width: 42 * s) { onKeyCombo([0x11, 0x10, 0x5A]) }
-                        tapButton("+", id: "zp", width: 42 * s) { onWheel(120) }
-                        tapButton("-", id: "zm", width: 42 * s) { onWheel(-120) }
                     }
-                    .frame(width: 88 * s)
+                    .frame(width: 88 * s, height: min(desiredKeysHeight, availableKeysHeight))
                 }
                 .padding(6 * s)
                 .frame(width: 100 * s)
@@ -1904,21 +2058,7 @@ struct ExpressKeysBar: View {
         }
     }
 
-    @ViewBuilder
-    private var dockAndModeControls: some View {
-        Button {
-            haptic()
-            withAnimation(.spring(response: 0.25)) {
-                dockPosition = dockPosition.next
-            }
-        } label: {
-            Image(systemName: dockIcon)
-                .font(.system(size: 11 * s, weight: .semibold))
-                .frame(width: 28 * s, height: 24 * s)
-                .foregroundColor(.white.opacity(0.9))
-        }
-        .buttonStyle(ExpressTapButtonStyle(tint: .white))
-
+    private func profilePickerControl(maxWidth: CGFloat) -> some View {
         Menu {
             Section("Blender módok") {
                 ForEach(BlenderWorkspaceMode.allCases) { mode in
@@ -1966,15 +2106,16 @@ struct ExpressKeysBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 2 * s) {
+            HStack(spacing: 3 * s) {
                 Text(profileBadgeTitle)
                     .font(.system(size: 10 * s, weight: .bold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.65)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7 * s, weight: .bold))
             }
-            .frame(width: 56 * s, height: 24 * s)
+            .padding(.horizontal, 6 * s)
+            .frame(minWidth: 64 * s, maxWidth: maxWidth, minHeight: 24 * s, maxHeight: 24 * s)
             .foregroundColor(.orange)
             .background(Color.orange.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.85), lineWidth: 1.2))
@@ -1992,7 +2133,7 @@ struct ExpressKeysBar: View {
             toolMode = next
             previousDrawToolMode = next
         }
-        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 46 * s) { down in
+        holdModeButton(title: middleMouseLabel, icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 46 * s) { down in
             applyHoldToolMode(.middleMouse, down: down)
         }
         holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 46 * s) { down in
@@ -2005,15 +2146,6 @@ struct ExpressKeysBar: View {
         holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10, width: 40 * s)
         holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11, width: 38 * s)
         holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12, width: 34 * s)
-    }
-
-    private var dockIcon: String {
-        switch dockPosition {
-        case .left: return "rectangle.lefthalf.inset.filled"
-        case .right: return "rectangle.righthalf.inset.filled"
-        case .top: return "rectangle.tophalf.inset.filled"
-        case .bottom: return "rectangle.bottomhalf.inset.filled"
-        }
     }
 
     private func haptic() {
@@ -2147,6 +2279,10 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PencilOverlayView {
         let v = PencilOverlayView()
+        if transport == .usb {
+            usbManager.setSessionActive(true)
+            usbManager.attachViews(video: nil, overlay: v)
+        }
         applyProperties(to: v)
         DispatchQueue.main.async {
             onViewReady(v)
@@ -2155,6 +2291,10 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PencilOverlayView, context: Context) {
+        if transport == .usb {
+            usbManager.setSessionActive(true)
+            usbManager.attachViews(video: nil, overlay: uiView)
+        }
         applyProperties(to: uiView)
     }
 

@@ -19,6 +19,7 @@ enum TLSPinning {
         _ challenge: URLAuthenticationChallenge,
         expectedFingerprint: String,
         useTLS: Bool,
+        onRejected: (() -> Void)? = nil,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -34,12 +35,14 @@ enum TLSPinning {
 
         let expected = normalize(expectedFingerprint)
         guard !expected.isEmpty else {
+            onRejected?()
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
 
         guard let certChain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
               let leafCert = certChain.first else {
+            onRejected?()
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
@@ -51,6 +54,7 @@ enum TLSPinning {
         if actualHex == expected {
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
+            onRejected?()
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
@@ -271,16 +275,71 @@ final class UsbListenerManager: ObservableObject {
     @Published var listenError: String? = nil
 
     var onUsbStateChanged: ((Bool) -> Void)?
-    var onBinaryFrame: ((Data) -> Void)?
-    var onTextMessage: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "com.ipadtoll.usb.ws", qos: .userInteractive)
     private var listener: NWListener?
     private var activeConnection: NWConnection?
 
+    // Protected by `queue` so early USB-C frames (e.g. initial SPS/PPS/IDR) are never dropped
+    // and callbacks never read SwiftUI @State off the main thread.
+    private var sessionActive = false
+    private weak var attachedVideoView: NativeH264View?
+    private weak var attachedOverlayView: PencilOverlayView?
+    private var pendingBinaryFrames: [Data] = []
+    private var pendingTextMessages: [String] = []
+
     deinit {
         listener?.cancel()
         activeConnection?.cancel()
+    }
+
+    func setSessionActive(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.sessionActive = active
+            if !active {
+                self.pendingBinaryFrames.removeAll()
+                self.pendingTextMessages.removeAll()
+            }
+        }
+    }
+
+    func attachViews(video: NativeH264View?, overlay: PencilOverlayView?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let video {
+                self.attachedVideoView = video
+                if self.sessionActive, !self.pendingBinaryFrames.isEmpty {
+                    let buffered = self.pendingBinaryFrames
+                    self.pendingBinaryFrames.removeAll()
+                    for pkt in buffered {
+                        video.ingestExternalBinaryPacket(pkt)
+                    }
+                }
+            }
+            if let overlay {
+                self.attachedOverlayView = overlay
+            }
+            if self.sessionActive, !self.pendingTextMessages.isEmpty {
+                let bufferedText = self.pendingTextMessages
+                self.pendingTextMessages.removeAll()
+                for text in bufferedText {
+                    self.attachedVideoView?.ingestExternalControlMessage(text)
+                    self.attachedOverlayView?.ingestExternalControlMessage(text)
+                }
+            }
+        }
+    }
+
+    func detachViews() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.sessionActive = false
+            self.attachedVideoView = nil
+            self.attachedOverlayView = nil
+            self.pendingBinaryFrames.removeAll()
+            self.pendingTextMessages.removeAll()
+        }
     }
 
     func startListening() {
@@ -319,11 +378,18 @@ final class UsbListenerManager: ObservableObject {
                         self.listenError = nil
                     }
                 case .failed(let error):
+                    if self.listener === newListener {
+                        self.listener = nil
+                    }
+                    newListener.cancel()
                     DispatchQueue.main.async {
                         self.isListening = false
                         self.listenError = "Az USB-C port nem elérhető: \(error.localizedDescription)"
                     }
                 case .cancelled:
+                    if self.listener === newListener {
+                        self.listener = nil
+                    }
                     DispatchQueue.main.async { self.isListening = false }
                 default:
                     break
@@ -343,6 +409,9 @@ final class UsbListenerManager: ObservableObject {
     func stopListening() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.sessionActive = false
+            self.pendingBinaryFrames.removeAll()
+            self.pendingTextMessages.removeAll()
             self.activeConnection?.cancel()
             self.activeConnection = nil
             self.listener?.cancel()
@@ -360,6 +429,9 @@ final class UsbListenerManager: ObservableObject {
     func disconnectActiveClient() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.sessionActive = false
+            self.pendingBinaryFrames.removeAll()
+            self.pendingTextMessages.removeAll()
             self.activeConnection?.cancel()
             self.activeConnection = nil
             DispatchQueue.main.async {
@@ -419,6 +491,27 @@ final class UsbListenerManager: ObservableObject {
         conn.start(queue: queue)
     }
 
+    private func dispatchBinaryOnQueue(_ data: Data) {
+        guard sessionActive else { return }
+        if let video = attachedVideoView {
+            video.ingestExternalBinaryPacket(data)
+        } else if pendingBinaryFrames.count < 24 {
+            pendingBinaryFrames.append(data)
+        }
+    }
+
+    private func dispatchTextOnQueue(_ text: String) {
+        guard sessionActive else { return }
+        if attachedVideoView == nil && attachedOverlayView == nil {
+            if pendingTextMessages.count < 24 {
+                pendingTextMessages.append(text)
+            }
+            return
+        }
+        attachedVideoView?.ingestExternalControlMessage(text)
+        attachedOverlayView?.ingestExternalControlMessage(text)
+    }
+
     private func receiveLoopOnQueue(conn: NWConnection) {
         conn.receiveMessage { [weak self] content, context, _, error in
             guard let self, self.activeConnection === conn else { return }
@@ -432,20 +525,19 @@ final class UsbListenerManager: ObservableObject {
                 let wsMeta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
                 switch wsMeta?.opcode {
                 case .binary:
-                    self.onBinaryFrame?(data)
+                    self.dispatchBinaryOnQueue(data)
                 case .text:
                     if let text = String(data: data, encoding: .utf8) {
-                        self.onTextMessage?(text)
+                        self.dispatchTextOnQueue(text)
                     }
                 case .close:
                     conn.cancel()
                     return
                 default:
-                    // Fallback heuristic if opcode metadata is absent
                     if let text = String(data: data, encoding: .utf8), text.hasPrefix("{") {
-                        self.onTextMessage?(text)
+                        self.dispatchTextOnQueue(text)
                     } else {
-                        self.onBinaryFrame?(data)
+                        self.dispatchBinaryOnQueue(data)
                     }
                 }
             }

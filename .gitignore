@@ -1,17 +1,25 @@
 # Build artifacts
 *.ipa
 *.exe
+*.pdb
 Payload/
 publish/
 host/**/bin/
 host/**/obj/
 ios_client/build/
-ios_client/Payload/
 
 # Xcode & macOS
 ios_client/*.xcodeproj/
+*.xcworkspace/
 xcuserdata/
 .DS_Store
+
+# IDE & Editor
+.cursor/
+.vs/
+.vscode/
+*.user
+*.suo
 
 # Signing keys & certificates
 *.p12
