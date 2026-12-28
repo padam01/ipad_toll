@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var showSettings = false
 
     @State private var toolMode: PenToolMode = .pen
+    @State private var pressureMode: PressureMode = .auto
     @State private var pressureCurve: PressureCurve = .linear
     @State private var doubleTapAction: PencilDoubleTapAction = .toggleEraser
 
@@ -73,6 +74,7 @@ struct ContentView: View {
                     port: Int(pcPort) ?? 8080,
                     monitorIndex: selectedMonitor,
                     toolMode: toolMode,
+                    pressureMode: pressureMode,
                     pressureCurve: pressureCurve,
                     doubleTapAction: doubleTapAction,
                     onViewReady: { overlayRef = $0 },
@@ -174,12 +176,22 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
                     Form {
-                        Section("Wacom Nyomásgörbe") {
-                            Picker("Görbe", selection: $pressureCurve) {
-                                ForEach(PressureCurve.allCases) { c in
-                                    Text(c.rawValue).tag(c)
+                        Section("Wacom Nyomásérzékelés") {
+                            Picker("Nyomás mód", selection: $pressureMode) {
+                                ForEach(PressureMode.allCases) { m in
+                                    Text(m.rawValue).tag(m)
                                 }
                             }
+                            if pressureMode != .off {
+                                Picker("Nyomásgörbe", selection: $pressureCurve) {
+                                    ForEach(PressureCurve.allCases) { c in
+                                        Text(c.rawValue).tag(c)
+                                    }
+                                }
+                            }
+                            Text("Nem kompatibilis iPadeken (ahol a hardver nem ad erő-adatot) automatikusan kikapcsol és fix 100%-ot küld.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                         Section("Apple Pencil Dupla Koppintás") {
                             Picker("Művelet", selection: $doubleTapAction) {
@@ -351,6 +363,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     let port: Int
     let monitorIndex: Int
     let toolMode: PenToolMode
+    let pressureMode: PressureMode
     let pressureCurve: PressureCurve
     let doubleTapAction: PencilDoubleTapAction
     let onViewReady: (PencilOverlayView) -> Void
@@ -367,6 +380,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         v.onDoubleTapAction = onDoubleTap
         v.monitorIndex = monitorIndex
         v.toolMode = toolMode
+        v.pressureMode = pressureMode
         v.pressureCurve = pressureCurve
         v.doubleTapAction = doubleTapAction
         v.connect(host: host, port: port)
@@ -379,6 +393,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: PencilOverlayView, context: Context) {
         uiView.monitorIndex = monitorIndex
         uiView.toolMode = toolMode
+        uiView.pressureMode = pressureMode
         uiView.pressureCurve = pressureCurve
         uiView.doubleTapAction = doubleTapAction
     }

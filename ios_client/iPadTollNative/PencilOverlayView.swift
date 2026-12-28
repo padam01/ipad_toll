@@ -7,6 +7,14 @@ enum PenToolMode {
     case rightMouse
 }
 
+enum PressureMode: String, CaseIterable, Identifiable {
+    case auto = "Automatikus (ajánlott)"
+    case on = "Mindig bekapcsolva"
+    case off = "Kikapcsolva (Fix 100%)"
+
+    var id: String { rawValue }
+}
+
 enum PressureCurve: String, CaseIterable, Identifiable {
     case soft = "Puha (0.6)"
     case linear = "Lineáris (1.0)"
@@ -49,8 +57,10 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     var toolMode: PenToolMode = .pen {
         didSet { updateCursorStyle() }
     }
+    var pressureMode: PressureMode = .auto
     var pressureCurve: PressureCurve = .linear
     var doubleTapAction: PencilDoubleTapAction = .toggleEraser
+    private(set) var hardwarePressureSupported: Bool = true
 
     private(set) var zoomScale: CGFloat = 1.0
     private(set) var panOffset: CGSize = .zero
@@ -344,8 +354,16 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     // MARK: - Helpers & Senders
     private func curvedPressure(_ touch: UITouch) -> CGFloat {
-        guard touch.maximumPossibleForce > 0 else { return 0.5 }
-        let raw = min(1.0, max(0.01, touch.force / touch.maximumPossibleForce))
+        // Disable pressure sensitivity on incompatible iPads / styluses (e.g. Apple Pencil USB-C where maximumPossibleForce == 0)
+        if touch.maximumPossibleForce <= 0 {
+            hardwarePressureSupported = false
+            return 1.0
+        }
+        hardwarePressureSupported = true
+        if pressureMode == .off {
+            return 1.0
+        }
+        let raw = min(1.0, max(0.05, touch.force / touch.maximumPossibleForce))
         return pow(raw, pressureCurve.gamma)
     }
 
