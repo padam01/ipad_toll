@@ -503,7 +503,7 @@ struct RegionCropOverlayView: View {
 
 // MARK: - Interactive 3-Point Pressure Curve Editor + Live Pencil Test Pad
 
-/// Locks every ancestor scroll view so a pencil stroke or curve drag is not stolen by the settings Form.
+/// Locks the settings Form scroll and the sheet pull-down so a pencil stroke is not cancelled.
 private enum AncestorScrollLock {
     static func setEnabled(_ enabled: Bool, from view: UIView) {
         var current: UIView? = view.superview
@@ -512,7 +512,22 @@ private enum AncestorScrollLock {
                 scroll.isScrollEnabled = enabled
                 scroll.panGestureRecognizer.isEnabled = enabled
             }
+            // The settings sheet dismisses with a pan on a container above the Form.
+            // Leaving that pan enabled lets a downward stroke pull the whole window away.
+            if !(node is UIScrollView) {
+                for gesture in node.gestureRecognizers ?? [] where gesture is UIPanGestureRecognizer {
+                    gesture.isEnabled = enabled
+                }
+            }
             current = node.superview
+        }
+
+        var responder: UIResponder? = view
+        while let current = responder {
+            if let controller = current as? UIViewController {
+                controller.isModalInPresentation = !enabled
+            }
+            responder = current.next
         }
     }
 }
@@ -546,6 +561,7 @@ private struct ParentScrollLock: UIViewRepresentable {
 
 struct PressureCurveEditorView: View {
     @Binding var curve: PressureCurveConfig
+    var onInteractionLock: (Bool) -> Void = { _ in }
     @State private var liveRawPressure: CGFloat = 0
     @State private var liveMappedPressure: CGFloat = 0
     @State private var curveDragActive = false
@@ -647,6 +663,15 @@ struct PressureCurveEditorView: View {
         }
         .padding(.vertical, 4)
         .background(ParentScrollLock(locked: curveDragActive || pressurePadActive))
+        .onChange(of: curveDragActive) { _ in
+            onInteractionLock(curveDragActive || pressurePadActive)
+        }
+        .onChange(of: pressurePadActive) { _ in
+            onInteractionLock(curveDragActive || pressurePadActive)
+        }
+        .onDisappear {
+            onInteractionLock(false)
+        }
     }
 
     private func controlHandle(
@@ -734,6 +759,7 @@ private final class PressureTestPadUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
+        // Lock before the sheet's dismiss pan can recognize the downward stroke.
         AncestorScrollLock.setEnabled(false, from: self)
         onStrokeActive?(true)
         segments.removeAll()

@@ -13,8 +13,8 @@ targets:
       path: iPadTollNative/Info.plist
       properties:
         CFBundleDisplayName: iPad Toll
-        CFBundleShortVersionString: "2.1.0"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "2.1.1"
+        CFBundleVersion: "4"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationLandscapeLeft

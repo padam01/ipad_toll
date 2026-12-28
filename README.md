@@ -33,7 +33,7 @@ Vezeték nélküli (**TLS 1.3 Wi-Fi**) és vezetékes (**USB-C `<1 ms`**) képer
    - Opcionális kapcsolók: `--port=8080`, `--pin=123456`, `--console`, `--no-tls` (csak debug célra).
 4. **Csatlakozás:**
    - **Wi-Fi (TLS 1.3):** Olvasd be a tálcaablakban megjelenő **QR-kódot** az iPad appal (vagy válaszd ki a **Bonjour** listából és add meg a 6 számjegyű PIN-t). Legközelebb a mentett PC 1 érintéssel, PIN nélkül újracsatlakozik.
-   - **USB-C (`<1 ms`):** Dugd össze az iPadet és a PC-t kábellel, nyisd meg az iPad appot — ha az Apple Mobile Device Service fut a PC-n, automatikusan megjelenik és csatlakozik `USB-C` módban.
+   - **USB-C (`<1 ms`):** Dugd össze az iPadet és a PC-t kábellel, nyisd meg az iPad appot, majd a webcím mellett koppints az **USB-C** gombra. PIN és Wi-Fi nem kell.
 5. **Blender:** `Edit > Preferences > Input > Tablet > Tablet API` → **`Windows Ink`**.
 
 ## Virtuális 2. kijelző

@@ -16,7 +16,7 @@ Natív SwiftUI + UIKit iPadOS kliens közvetlen **`UIHoverGestureRecognizer`**, 
 6. **Csatlakozás:**
    - **QR-kód (ajánlott, TLS 1.3):** Koppints a QR-kód olvasóra, és szkenneld be a PC tálcaablakában megjelenő kódot — a kapcsolat TLS 1.3 ujjlenyomat-ellenőrzéssel (`wss://`) indul, és a PC elmentésre kerül 1-koppintásos újracsatlakozáshoz.
    - **Bonjour / Kézi IP:** Válaszd ki a helyi hálózaton automatikusan megjelenő PC-t, és add meg a 6 számjegyű PIN-t.
-   - **USB-C (`<1 ms`):** Kábellel csatlakoztatva (ha a PC-n fut az Apple Mobile Device Service) az iPad `8081`-es lokális portján keresztül Wi-Fi nélkül is automatikusan létrejön a kapcsolat (`USB-C` jelvény a HUD-on).
+   - **USB-C (`<1 ms`):** Kábellel csatlakoztatva (ha a PC-n fut az Apple Mobile Device Service) a webcím mellett megjelenő **USB-C** gombbal lehet belépni, Wi-Fi és PIN nélkül (`USB-C` jelvény a HUD-on).
 
 ## Főbb alkalmazáson belüli funkciók (v2.0)
 - **Alacsony késleltetésű videódekóder (`0x03` H.264 / `0x04` HEVC / `0x02` JPEG):** Hossz-prefixelt AVCC/HVCC csomagolás, **Ultra gyors / Kiegyensúlyozott / Éles szöveg** presetek, `Auto / HEVC / H.264` kodek választó, **30 / 60 / 120 FPS**, **10–50 Mbps**, **PC kurzor mutatása** és valós `capToSendMs + RTT/2 + encode + decode` HUD telemetria.

@@ -332,7 +332,7 @@ public sealed class HostServer : IDisposable
             _clients.TryRemove(session, out _);
             session.ReleaseHeldInputs();
 
-            if (session.Role == "ipad-video" && !HasVideoViewer())
+            if (session.WantsVideo && !HasVideoViewer())
             {
                 HostLog.Info("[Video] Utolsó ipad-video kliens lecsatlakozott -> stream leállítása.");
                 _video.Stop();
@@ -389,7 +389,17 @@ public sealed class HostServer : IDisposable
                 case "register":
                 {
                     string role = root.TryGetProperty("role", out JsonElement rEl) ? (rEl.GetString() ?? "") : "";
-                    client.Role = role;
+                    // USB-C uses one socket for picture and pen. The later ipad-pen
+                    // registration must not replace ipad-video, or frames stop being sent.
+                    if (role == "ipad-video")
+                    {
+                        client.WantsVideo = true;
+                        client.Role = role;
+                    }
+                    else if (!(client.Transport == "usb" && client.WantsVideo))
+                    {
+                        client.Role = role;
+                    }
                     NativeInput.RefreshMonitors();
                     string[] mons = NativeInput.GetMonitorWireDescriptors();
                     client.EnqueueText(JsonSerializer.Serialize(new { type = "monitors", monitors = mons }));
@@ -664,7 +674,7 @@ public sealed class HostServer : IDisposable
     {
         foreach (ClientSession c in _clients.Keys)
         {
-            if (!c.IsClosed && c.Authenticated && c.Role == "ipad-video") return true;
+            if (!c.IsClosed && c.Authenticated && c.WantsVideo) return true;
         }
         return false;
     }
@@ -673,7 +683,7 @@ public sealed class HostServer : IDisposable
     {
         foreach (ClientSession c in _clients.Keys)
         {
-            if (!c.IsClosed && c.Authenticated && c.Role == "ipad-video")
+            if (!c.IsClosed && c.Authenticated && c.WantsVideo)
             {
                 c.EnqueueVideo(packet, isKeyframe);
             }
@@ -800,6 +810,7 @@ internal sealed class ClientSession : IDisposable
 
     public string Transport { get; }
     public volatile string Role = "";
+    public volatile bool WantsVideo;
     public volatile bool Authenticated;
     public int FailedAuthAttempts;
 
