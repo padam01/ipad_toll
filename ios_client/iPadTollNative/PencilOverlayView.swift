@@ -15,21 +15,11 @@ enum PressureMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum PressureCurve: String, CaseIterable, Identifiable {
-    case soft = "Puha (0.6)"
-    case linear = "Lineáris (1.0)"
-    case firm = "Kemény (1.5)"
-    case heavy = "Erős (2.0)"
+enum FingerGestureMode: String, CaseIterable, Identifiable {
+    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Pan/Zoom)"
+    case localLoupe = "Helyi képernyő nagyítás"
 
     var id: String { rawValue }
-    var gamma: CGFloat {
-        switch self {
-        case .soft: return 0.6
-        case .linear: return 1.0
-        case .firm: return 1.5
-        case .heavy: return 2.0
-        }
-    }
 }
 
 enum PencilDoubleTapAction: String, CaseIterable, Identifiable {
@@ -58,7 +48,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         didSet { updateCursorStyle() }
     }
     var pressureMode: PressureMode = .auto
-    var pressureCurve: PressureCurve = .linear
+    var pressureGamma: Double = 1.0
+    var fingerGestureMode: FingerGestureMode = .blenderViewport
     var doubleTapAction: PencilDoubleTapAction = .toggleEraser
     private(set) var hardwarePressureSupported: Bool = true
 
@@ -66,6 +57,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private(set) var panOffset: CGSize = .zero
     private var startZoom: CGFloat = 1.0
     private var startPan: CGSize = .zero
+    private var lastPinchScale: CGFloat = 1.0
+    private var isBlenderPanShiftHeld = false
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -108,19 +101,27 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
 
-        // 2. Finger Pinch-to-Zoom (local detail loupe, fingers only)
+        // 2. Finger Pinch-to-Zoom (Blender Zoom or local detail loupe)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         pinch.delegate = self
         addGestureRecognizer(pinch)
 
-        // 3. 2-Finger Pan (fingers only)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pan.minimumNumberOfTouches = 2
-        pan.maximumNumberOfTouches = 2
-        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        pan.delegate = self
-        addGestureRecognizer(pan)
+        // 3. 1-Finger Pan = Blender Orbit (MMB)
+        let oneFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleOneFingerOrbit(_:)))
+        oneFingerPan.minimumNumberOfTouches = 1
+        oneFingerPan.maximumNumberOfTouches = 1
+        oneFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        oneFingerPan.delegate = self
+        addGestureRecognizer(oneFingerPan)
+
+        // 4. 2-Finger Pan = Blender Pan (Shift+MMB) or local pan
+        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerPan.delegate = self
+        addGestureRecognizer(twoFingerPan)
 
         // 4. 2-Finger Tap = Undo (Ctrl+Z)
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
@@ -151,6 +152,20 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        if fingerGestureMode == .blenderViewport {
+            if recognizer.state == .began {
+                lastPinchScale = 1.0
+            } else if recognizer.state == .changed {
+                let delta = recognizer.scale - lastPinchScale
+                if abs(delta) >= 0.04 {
+                    let wheel = delta > 0 ? 120 : -120
+                    sendWheel(wheel)
+                    lastPinchScale = recognizer.scale
+                }
+            }
+            return
+        }
+
         if recognizer.state == .began {
             startZoom = zoomScale
         } else if recognizer.state == .changed {
@@ -163,7 +178,43 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
-    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+    @objc private func handleOneFingerOrbit(_ recognizer: UIPanGestureRecognizer) {
+        guard fingerGestureMode == .blenderViewport else { return }
+        let loc = recognizer.location(in: self)
+        switch recognizer.state {
+        case .began:
+            sendMouse(action: "down", button: "middle", point: loc)
+        case .changed:
+            sendMouse(action: "move", button: "", point: loc)
+        case .ended, .cancelled:
+            sendMouse(action: "up", button: "middle", point: loc)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        if fingerGestureMode == .blenderViewport {
+            let loc = recognizer.location(in: self)
+            switch recognizer.state {
+            case .began:
+                isBlenderPanShiftHeld = true
+                sendKeyDown(0x10) // Shift
+                sendMouse(action: "down", button: "middle", point: loc)
+            case .changed:
+                sendMouse(action: "move", button: "", point: loc)
+            case .ended, .cancelled:
+                sendMouse(action: "up", button: "middle", point: loc)
+                if isBlenderPanShiftHeld {
+                    sendKeyUp(0x10)
+                    isBlenderPanShiftHeld = false
+                }
+            default:
+                break
+            }
+            return
+        }
+
         if recognizer.state == .began {
             startPan = panOffset
         } else if recognizer.state == .changed {
@@ -364,7 +415,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return 1.0
         }
         let raw = min(1.0, max(0.05, touch.force / touch.maximumPossibleForce))
-        return pow(raw, pressureCurve.gamma)
+        return pow(raw, CGFloat(pressureGamma))
     }
 
     private func computeTilt(altitude: CGFloat, azimuth: CGFloat) -> (Int, Int) {

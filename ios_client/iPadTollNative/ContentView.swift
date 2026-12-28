@@ -34,7 +34,8 @@ struct ContentView: View {
     @State private var toolMode: PenToolMode = .pen
     @State private var blenderMode: BlenderWorkspaceMode = .sculpt
     @State private var pressureMode: PressureMode = .auto
-    @State private var pressureCurve: PressureCurve = .linear
+    @AppStorage("pressureGamma") private var pressureGamma: Double = 1.0
+    @State private var fingerGestureMode: FingerGestureMode = .blenderViewport
     @State private var doubleTapAction: PencilDoubleTapAction = .toggleEraser
 
     @State private var zoomScale: CGFloat = 1.0
@@ -112,7 +113,8 @@ struct ContentView: View {
                     monitorIndex: selectedMonitor,
                     toolMode: toolMode,
                     pressureMode: pressureMode,
-                    pressureCurve: pressureCurve,
+                    pressureGamma: pressureGamma,
+                    fingerGestureMode: fingerGestureMode,
                     doubleTapAction: doubleTapAction,
                     onViewReady: { overlayRef = $0 },
                     onStatus: { statusText = $0 },
@@ -221,13 +223,35 @@ struct ContentView: View {
                                 }
                             }
                             if pressureMode != .off {
-                                Picker("Nyomásgörbe", selection: $pressureCurve) {
-                                    ForEach(PressureCurve.allCases) { c in
-                                        Text(c.rawValue).tag(c)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("Nyomásérzékenység (Gamma)")
+                                        Spacer()
+                                        Text(String(format: "%.2f", pressureGamma))
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Slider(value: $pressureGamma, in: 0.2...3.0, step: 0.05)
+                                    HStack {
+                                        Text("Puha (0.2)").font(.caption2).foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("Lineáris (1.0)").font(.caption2).foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("Kemény (3.0)").font(.caption2).foregroundColor(.secondary)
                                     }
                                 }
                             }
                             Text("Nem kompatibilis iPadeken (ahol a hardver nem ad erő-adatot) automatikusan kikapcsol és fix 100%-ot küld.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Section("Ujjmozdulatok (Orbit & Zoom)") {
+                            Picker("Ujj gesztusok", selection: $fingerGestureMode) {
+                                ForEach(FingerGestureMode.allCases) { g in
+                                    Text(g.rawValue).tag(g)
+                                }
+                            }
+                            Text("1 ujj húzás: Blender Orbit (MMB) · 2 ujj húzás: Pan · 2 ujj csípés: Zoom · 2/3 ujj koppintás: Undo/Redo")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -475,7 +499,8 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     let monitorIndex: Int
     let toolMode: PenToolMode
     let pressureMode: PressureMode
-    let pressureCurve: PressureCurve
+    let pressureGamma: Double
+    let fingerGestureMode: FingerGestureMode
     let doubleTapAction: PencilDoubleTapAction
     let onViewReady: (PencilOverlayView) -> Void
     let onStatus: (String) -> Void
@@ -492,7 +517,8 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         v.monitorIndex = monitorIndex
         v.toolMode = toolMode
         v.pressureMode = pressureMode
-        v.pressureCurve = pressureCurve
+        v.pressureGamma = pressureGamma
+        v.fingerGestureMode = fingerGestureMode
         v.doubleTapAction = doubleTapAction
         v.connect(host: host, port: port)
         DispatchQueue.main.async {
@@ -505,7 +531,8 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         uiView.monitorIndex = monitorIndex
         uiView.toolMode = toolMode
         uiView.pressureMode = pressureMode
-        uiView.pressureCurve = pressureCurve
+        uiView.pressureGamma = pressureGamma
+        uiView.fingerGestureMode = fingerGestureMode
         uiView.doubleTapAction = doubleTapAction
     }
 
