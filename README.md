@@ -1,20 +1,17 @@
-# iPad Toll Bridge (WebRTC + Windows Ink Hover)
+# iPad Toll — Wacom / Astropad Studio Mód (Natív C# Host + Natív iPadOS)
 
-Vezeték nélküli, alacsony késleltetésű képernyőtükrözés és **Apple Pencil (Hover + Nyomás + Dőlés)** vezérlés Windows PC-hez (pl. Blenderhez), **böngészőből (PWA)**, Mac/Xcode és külső `npm` csomagok nélkül.
+Alacsony késleltetésű vezeték nélküli képernyő- és **Apple Pencil (Hover + 240 Hz Nyomás + Dőlés + ExpressKeys)** vezérlés Windows PC-hez (pl. Blenderhez).
 
-## Fájlok
-- `server.js` — Helyi HTTPS + RFC 6455 WebSocket + WebRTC jelző szerver (automatikus self-signed PFX tanúsítvánnyal).
-- `pen_injector.ps1` — Natív Windows Ink (`CreateSyntheticPointerDevice(PT_PEN)`) injektor C# Win32 P/Invoke réteggel (`POINTER_FLAG_INRANGE` hover támogatással).
-- `public/sender.html` — Windows PC-s küldő (Chrome/Edge `getDisplayMedia` + NVENC hardveres WebRTC kódolás).
-- `public/ipad.html` — iPad Safari / PWA kliens (`PointerEvent` hover/pressure/tilt/twist továbbítás).
+## Struktúra
+- `host/iPadTollHost.cs` / `iPadTollHost.exe` — Natív x64 C# szerver (HTTP + WebSocket + közvetlen Win32 `InjectSyntheticPointerInput` & `SendInput`).
+- `start_fast.bat` — Gyors indító (szükség esetén újrafordítja és elindítja `iPadTollHost.exe`-t).
+- `public/sender.html` — PC-s WebRTC küldő (Chrome/Edge `getDisplayMedia` + NVENC H.264).
+- `public/ipad.html` — WebRTC videó megjelenítő (`?videoOnly=1` a natív iPad appba ágyazva).
+- `ios_client/` — Natív iPadOS (SwiftUI + `UIHoverGestureRecognizer` + ExpressKeys) forráskód és XcodeGen konfig.
+- `.github/workflows/build-ios.yml` — Automatikus GitHub Actions `.ipa` fordító.
 
 ## Használat
-1. Indítsd el a szervert a Windows PC-n:
-   ```powershell
-   npm start
-   ```
-   *(Alapértelmezés szerint sima HTTP-n fut a `8080`-as porton; ha mégis HTTPS kell, indítsd `HTTPS=1` környezeti változóval.)*
-2. **PC-n (Chrome vagy Edge):** Nyisd meg a `http://localhost:8080/sender` címet, és kattints a **Képernyő megosztása** gombra (válaszd ki a megosztandó monitort vagy a Blender ablakot).
-3. **iPaden (Safari):** Nyisd meg a konzolban kiírt `http://<PC-IP>:8080/` címet. Opcionálisan: *Megosztás → Főképernyőhöz adás* (teljes képernyős PWA).
-4. **Blender beállítás:** `Edit > Preferences > Input > Tablet > Tablet API` → **Windows Ink**.
-5. **Tűzfal:** Ha az iPad nem éri el a `8080`-as portot, engedélyezd a bejövő TCP `8080` portot a Windows tűzfalon (Private hálózaton).
+1. Indítsd el a Windows PC-n a `start_fast.bat` fájlt (vagy `.\iPadTollHost.exe`).
+2. **PC-n (Chrome vagy Edge):** Nyisd meg a `http://localhost:8080/sender` címet, és indítsd el a képernyőmegosztást.
+3. **iPaden:** Nyisd meg a telepített **iPad Toll** natív appot, add meg a PC LAN IP címét, és válaszd a **Csatlakozás** gombot.
+4. **Blender:** `Edit > Preferences > Input > Tablet > Tablet API` → **Windows Ink**.
