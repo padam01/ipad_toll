@@ -1,6 +1,21 @@
 import SwiftUI
 import WebKit
 
+enum BlenderWorkspaceMode: String, CaseIterable, Identifiable {
+    case sculpt = "Sculpt"
+    case object = "Object"
+    case edit = "Edit"
+    case grease = "Grease"
+
+    var id: String { rawValue }
+}
+
+struct QuickKeyItem: Identifiable {
+    let id = UUID()
+    let label: String
+    let vks: [Int]
+}
+
 struct ContentView: View {
     @AppStorage("pcHost") private var pcHost: String = "192.168.1.50"
     @AppStorage("pcPort") private var pcPort: String = "8080"
@@ -15,6 +30,7 @@ struct ContentView: View {
     @State private var showSettings = false
 
     @State private var toolMode: PenToolMode = .pen
+    @State private var blenderMode: BlenderWorkspaceMode = .sculpt
     @State private var pressureMode: PressureMode = .auto
     @State private var pressureCurve: PressureCurve = .linear
     @State private var doubleTapAction: PencilDoubleTapAction = .toggleEraser
@@ -159,6 +175,7 @@ struct ContentView: View {
                         if !quickKeysLeft { Spacer() }
                         ExpressKeysBar(
                             toolMode: $toolMode,
+                            blenderMode: $blenderMode,
                             shiftHeld: $shiftHeld,
                             ctrlHeld: $ctrlHeld,
                             altHeld: $altHeld,
@@ -223,6 +240,7 @@ struct ContentView: View {
 
 struct ExpressKeysBar: View {
     @Binding var toolMode: PenToolMode
+    @Binding var blenderMode: BlenderWorkspaceMode
     @Binding var shiftHeld: Bool
     @Binding var ctrlHeld: Bool
     @Binding var altHeld: Bool
@@ -232,43 +250,115 @@ struct ExpressKeysBar: View {
     let onKeyCombo: ([Int]) -> Void
     let onWheel: (Int) -> Void
 
-    var body: some View {
-        VStack(spacing: 6) {
-            // Mode switches
-            modeButton(title: "Toll", icon: "pencil", active: toolMode == .pen, tint: .cyan) {
-                toolMode = .pen
-            }
-            modeButton(title: "Radír", icon: "eraser", active: toolMode == .eraser, tint: .pink) {
-                toolMode = (toolMode == .eraser) ? .pen : .eraser
-            }
-            holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow) { down in
-                toolMode = down ? .middleMouse : .pen
-            }
-            holdModeButton(title: "Jobb", icon: "computermouse", active: toolMode == .rightMouse, tint: .orange) { down in
-                toolMode = down ? .rightMouse : .pen
-            }
-
-            Divider().frame(width: 36)
-
-            // Momentary Modifiers (hold while sculpting/orbiting)
-            holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10)
-            holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11)
-            holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12)
-
-            Divider().frame(width: 36)
-
-            // Blender Quick Actions
-            tapButton("Undo") { onKeyCombo([0x11, 0x5A]) }        // Ctrl+Z
-            tapButton("Redo") { onKeyCombo([0x11, 0x10, 0x5A]) }  // Ctrl+Shift+Z
-            tapButton("Méret") { onKeyCombo([0x46]) }             // F
-            tapButton("Erő") { onKeyCombo([0x10, 0x46]) }         // Shift+F
-            tapButton("Tab") { onKeyCombo([0x09]) }               // Tab
-            HStack(spacing: 4) {
-                tapButton("+") { onWheel(120) }
-                tapButton("-") { onWheel(-120) }
-            }
+    private var modeKeys: [QuickKeyItem] {
+        switch blenderMode {
+        case .sculpt:
+            return [
+                QuickKeyItem(label: "Méret", vks: [0x46]),            // F
+                QuickKeyItem(label: "Erő", vks: [0x10, 0x46]),        // Shift+F
+                QuickKeyItem(label: "Grab", vks: [0x47]),             // G
+                QuickKeyItem(label: "Smooth", vks: [0x53]),           // S
+                QuickKeyItem(label: "Clay", vks: [0x43]),             // C
+                QuickKeyItem(label: "Mask", vks: [0x4D]),             // M
+                QuickKeyItem(label: "Dynto", vks: [0x11, 0x44])       // Ctrl+D
+            ]
+        case .object:
+            return [
+                QuickKeyItem(label: "Grab", vks: [0x47]),             // G
+                QuickKeyItem(label: "Rot", vks: [0x52]),              // R
+                QuickKeyItem(label: "Scale", vks: [0x53]),            // S
+                QuickKeyItem(label: "Add", vks: [0x10, 0x41]),        // Shift+A
+                QuickKeyItem(label: "Dup", vks: [0x10, 0x44]),        // Shift+D
+                QuickKeyItem(label: "Del", vks: [0x58]),              // X
+                QuickKeyItem(label: "Tab", vks: [0x09])               // Tab
+            ]
+        case .edit:
+            return [
+                QuickKeyItem(label: "Extr", vks: [0x45]),             // E
+                QuickKeyItem(label: "Inset", vks: [0x49]),            // I
+                QuickKeyItem(label: "Bevel", vks: [0x11, 0x42]),      // Ctrl+B
+                QuickKeyItem(label: "Loop", vks: [0x11, 0x52]),       // Ctrl+R
+                QuickKeyItem(label: "Grab", vks: [0x47]),             // G
+                QuickKeyItem(label: "All", vks: [0x41]),              // A
+                QuickKeyItem(label: "Tab", vks: [0x09])               // Tab
+            ]
+        case .grease:
+            return [
+                QuickKeyItem(label: "Méret", vks: [0x46]),            // F
+                QuickKeyItem(label: "Erő", vks: [0x10, 0x46]),        // Shift+F
+                QuickKeyItem(label: "Grab", vks: [0x47]),             // G
+                QuickKeyItem(label: "Play", vks: [0x20]),             // Space
+                QuickKeyItem(label: "Előző", vks: [0x25]),            // Left
+                QuickKeyItem(label: "Köv", vks: [0x27]),              // Right
+                QuickKeyItem(label: "Tab", vks: [0x09])               // Tab
+            ]
         }
-        .padding(7)
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 6) {
+                // Blender Mode Switcher
+                Menu {
+                    ForEach(BlenderWorkspaceMode.allCases) { mode in
+                        Button {
+                            blenderMode = mode
+                        } label: {
+                            if blenderMode == mode {
+                                Label(mode.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(mode.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(blenderMode.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 48, height: 24)
+                        .background(Color.orange.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.orange, lineWidth: 1))
+                }
+
+                // Pen / Mouse modes
+                modeButton(title: "Toll", icon: "pencil", active: toolMode == .pen, tint: .cyan) {
+                    toolMode = .pen
+                }
+                modeButton(title: "Radír", icon: "eraser", active: toolMode == .eraser, tint: .pink) {
+                    toolMode = (toolMode == .eraser) ? .pen : .eraser
+                }
+                holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow) { down in
+                    toolMode = down ? .middleMouse : .pen
+                }
+                holdModeButton(title: "Jobb", icon: "computermouse", active: toolMode == .rightMouse, tint: .orange) { down in
+                    toolMode = down ? .rightMouse : .pen
+                }
+
+                Divider().frame(width: 36)
+
+                // Momentary Modifiers
+                holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10)
+                holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11)
+                holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12)
+
+                Divider().frame(width: 36)
+
+                // Dynamic Blender Mode Keys
+                ForEach(modeKeys) { item in
+                    tapButton(item.label) { onKeyCombo(item.vks) }
+                }
+
+                Divider().frame(width: 36)
+
+                tapButton("Undo") { onKeyCombo([0x11, 0x5A]) }
+                tapButton("Redo") { onKeyCombo([0x11, 0x10, 0x5A]) }
+                HStack(spacing: 4) {
+                    tapButton("+") { onWheel(120) }
+                    tapButton("-") { onWheel(-120) }
+                }
+            }
+            .padding(7)
+        }
+        .frame(maxHeight: 540)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
