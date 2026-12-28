@@ -543,6 +543,10 @@ namespace iPadTollHost
 
                 int frameCount = 0;
                 var fpsTimer = Stopwatch.StartNew();
+                Bitmap srcBmp = null;
+                Bitmap dstBmp = null;
+                int cachedW = 0, cachedH = 0, cachedDstW = 0, cachedDstH = 0;
+                var ms = new MemoryStream(131072);
 
                 while (_jpegRunning)
                 {
@@ -556,52 +560,63 @@ namespace iPadTollHost
                         NativeWin32.RECT mon = NativeWin32.GetMonitorRect(monitorIndex);
                         int srcW = Math.Max(1, mon.Right - mon.Left);
                         int srcH = Math.Max(1, mon.Bottom - mon.Top);
+                        int maxW = 1280;
+                        int dstW = srcW > maxW ? maxW : srcW;
+                        int dstH = srcW > maxW ? (int)Math.Round(srcH * ((double)maxW / srcW)) : srcH;
 
-                        using (var srcBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb))
+                        if (srcBmp == null || cachedW != srcW || cachedH != srcH)
+                        {
+                            if (srcBmp != null) srcBmp.Dispose();
+                            srcBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb);
+                            cachedW = srcW;
+                            cachedH = srcH;
+                        }
+                        if (dstW != srcW && (dstBmp == null || cachedDstW != dstW || cachedDstH != dstH))
+                        {
+                            if (dstBmp != null) dstBmp.Dispose();
+                            dstBmp = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb);
+                            cachedDstW = dstW;
+                            cachedDstH = dstH;
+                        }
+
                         using (var gSrc = Graphics.FromImage(srcBmp))
                         {
                             IntPtr hdcDest = gSrc.GetHdc();
                             IntPtr hdcSrc = GetDC(IntPtr.Zero);
-                            BitBlt(hdcDest, 0, 0, srcW, srcH, hdcSrc, mon.Left, mon.Top, 0x00CC0020); // SRCCOPY
+                            BitBlt(hdcDest, 0, 0, srcW, srcH, hdcSrc, mon.Left, mon.Top, 0x00CC0020);
                             ReleaseDC(IntPtr.Zero, hdcSrc);
                             gSrc.ReleaseHdc(hdcDest);
+                        }
 
-                            // Downscale slightly if >1600px wide for ultra-low-latency Wi-Fi
-                            int dstW = srcW > 1600 ? 1600 : srcW;
-                            int dstH = srcW > 1600 ? (int)Math.Round(srcH * (1600.0 / srcW)) : srcH;
-
-                            using (var ms = new MemoryStream(131072))
+                        ms.SetLength(0);
+                        ms.WriteByte(0x02); // 0x02 = JPEG frame
+                        if (dstW != srcW)
+                        {
+                            using (var gDst = Graphics.FromImage(dstBmp))
                             {
-                                ms.WriteByte(0x02); // 0x02 = JPEG frame
-                                if (dstW != srcW)
-                                {
-                                    using (var dstBmp = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
-                                    using (var gDst = Graphics.FromImage(dstBmp))
-                                    {
-                                        gDst.InterpolationMode = InterpolationMode.Bilinear;
-                                        gDst.DrawImage(srcBmp, 0, 0, dstW, dstH);
-                                        dstBmp.Save(ms, jpegCodec, encParams);
-                                    }
-                                }
-                                else
-                                {
-                                    srcBmp.Save(ms, jpegCodec, encParams);
-                                }
-
-                                byte[] packet = ms.ToArray();
-                                _lastEncodeMs = (int)sw.ElapsedMilliseconds;
-                                frameCount++;
-                                if (fpsTimer.ElapsedMilliseconds >= 1000)
-                                {
-                                    _currentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
-                                    frameCount = 0;
-                                    fpsTimer.Restart();
-                                }
-                                foreach (var c in _clients.Keys)
-                                {
-                                    if (c.Role == "ipad-video") c.SendBinary(packet);
-                                }
+                                gDst.CompositingMode = CompositingMode.SourceCopy;
+                                gDst.InterpolationMode = InterpolationMode.Low;
+                                gDst.DrawImage(srcBmp, 0, 0, dstW, dstH);
                             }
+                            dstBmp.Save(ms, jpegCodec, encParams);
+                        }
+                        else
+                        {
+                            srcBmp.Save(ms, jpegCodec, encParams);
+                        }
+
+                        byte[] packet = ms.ToArray();
+                        _lastEncodeMs = (int)sw.ElapsedMilliseconds;
+                        frameCount++;
+                        if (fpsTimer.ElapsedMilliseconds >= 1000)
+                        {
+                            _currentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
+                            frameCount = 0;
+                            fpsTimer.Restart();
+                        }
+                        foreach (var c in _clients.Keys)
+                        {
+                            if (c.Role == "ipad-video") c.SendBinary(packet);
                         }
                     }
                     catch { }
@@ -609,6 +624,10 @@ namespace iPadTollHost
                     int wait = frameDelayMs - (int)sw.ElapsedMilliseconds;
                     if (wait > 0) Thread.Sleep(wait);
                 }
+
+                if (srcBmp != null) srcBmp.Dispose();
+                if (dstBmp != null) dstBmp.Dispose();
+                ms.Dispose();
             });
         }
 
