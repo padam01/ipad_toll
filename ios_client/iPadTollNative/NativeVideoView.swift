@@ -1,0 +1,214 @@
+import UIKit
+import AVFoundation
+import CoreMedia
+import SwiftUI
+
+/// Hardware H.264 VideoToolbox decoder using AVSampleBufferDisplayLayer.
+/// Receives raw Annex-B NAL units over WebSocket binary frames from iPadTollHost.exe (ddagrab + h264_nvenc).
+final class NativeH264View: UIView, URLSessionWebSocketDelegate {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+
+    private var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+
+    var onError: ((String) -> Void)?
+    var onVideoAspect: ((CGFloat) -> Void)?
+
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var urlSession: URLSession?
+
+    private var spsData: Data?
+    private var ppsData: Data?
+    private var formatDescription: CMVideoFormatDescription?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        displayLayer.videoGravity = .resizeAspect
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        backgroundColor = .black
+        displayLayer.videoGravity = .resizeAspect
+        isUserInteractionEnabled = false
+    }
+
+    func connect(host: String, port: Int, monitor: Int, fps: Int = 60, mbps: Int = 30) {
+        disconnect()
+        guard let url = URL(string: "ws://\(host):\(port)") else { return }
+        urlSession = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        webSocketTask = urlSession?.webSocketTask(with: url)
+        webSocketTask?.resume()
+        listen()
+
+        let reg = "{\"type\":\"register\",\"role\":\"ipad-video\"}"
+        let start = "{\"type\":\"start-nvenc\",\"monitor\":\(monitor),\"fps\":\(fps),\"mbps\":\(mbps)}"
+        webSocketTask?.send(.string(reg)) { _ in }
+        webSocketTask?.send(.string(start)) { _ in }
+    }
+
+    func disconnect() {
+        webSocketTask?.send(.string("{\"type\":\"stop-nvenc\"}")) { _ in }
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+        displayLayer.flushAndRemoveImage()
+    }
+
+    private func listen() {
+        webSocketTask?.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .data(let nal):
+                    self.handleNalUnit(nal)
+                case .string(let text):
+                    if text.contains("nvenc-error") {
+                        DispatchQueue.main.async {
+                            self.onError?(text)
+                        }
+                    }
+                @unknown default:
+                    break
+                }
+                self.listen()
+            case .failure:
+                break
+            }
+        }
+    }
+
+    private func handleNalUnit(_ nal: Data) {
+        guard !nal.isEmpty else { return }
+        let nalType = nal[0] & 0x1F
+
+        if nalType == 7 {
+            spsData = nal
+            rebuildFormatDescription()
+            return
+        }
+        if nalType == 8 {
+            ppsData = nal
+            rebuildFormatDescription()
+            return
+        }
+        if nalType == 6 { return } // SEI
+
+        guard let fmt = formatDescription else { return }
+        if nalType == 1 || nalType == 5 {
+            enqueueAvccFrame(nal: nal, formatDescription: fmt)
+        }
+    }
+
+    private func rebuildFormatDescription() {
+        guard let sps = spsData, let pps = ppsData else { return }
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus = sps.withUnsafeBytes { spsBuf in
+            pps.withUnsafeBytes { ppsBuf in
+                guard let spsPtr = spsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let ppsPtr = ppsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return -1
+                }
+                let pointers = [spsPtr, ppsPtr]
+                let sizes = [sps.count, pps.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+        }
+        if status == noErr, let desc {
+            formatDescription = desc
+            let dims = CMVideoFormatDescriptionGetDimensions(desc)
+            if dims.width > 0 && dims.height > 0 {
+                let aspect = CGFloat(dims.width) / CGFloat(dims.height)
+                DispatchQueue.main.async {
+                    self.onVideoAspect?(aspect)
+                }
+            }
+        }
+    }
+
+    private func enqueueAvccFrame(nal: Data, formatDescription: CMVideoFormatDescription) {
+        var lenBE = UInt32(nal.count).bigEndian
+        var avcc = Data(bytes: &lenBE, count: 4)
+        avcc.append(nal)
+
+        var blockBuffer: CMBlockBuffer?
+        let totalLen = avcc.count
+        let status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalLen,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalLen,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == kCMBlockBufferNoErr, let block = blockBuffer else { return }
+
+        avcc.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: totalLen)
+            }
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = totalLen
+        let sbStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: formatDescription,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sbStatus == noErr, let sb = sampleBuffer else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+        }
+        displayLayer.enqueue(sb)
+    }
+}
+
+struct NativeVideoRepresentable: UIViewRepresentable {
+    let host: String
+    let port: Int
+    let monitor: Int
+    let onError: (String) -> Void
+    let onAspect: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> NativeH264View {
+        let v = NativeH264View()
+        v.onError = onError
+        v.onAspect = onAspect
+        v.connect(host: host, port: port, monitor: monitor)
+        return v
+    }
+
+    func updateUIView(_ uiView: NativeH264View, context: Context) {}
+
+    static func dismantleUIView(_ uiView: NativeH264View, coordinator: ()) {
+        uiView.disconnect()
+    }
+}

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -425,21 +426,30 @@ namespace iPadTollHost
 
         public void SendText(string text)
         {
-            byte[] payload = Encoding.UTF8.GetBytes(text);
+            SendFrame(0x81, Encoding.UTF8.GetBytes(text));
+        }
+
+        public void SendBinary(byte[] payload)
+        {
+            SendFrame(0x82, payload);
+        }
+
+        private void SendFrame(byte opcodeByte, byte[] payload)
+        {
             int len = payload.Length;
             byte[] header;
             if (len < 126)
             {
-                header = new byte[] { 0x81, (byte)len };
+                header = new byte[] { opcodeByte, (byte)len };
             }
             else if (len < 65536)
             {
-                header = new byte[] { 0x81, 126, (byte)(len >> 8), (byte)(len & 0xFF) };
+                header = new byte[] { opcodeByte, 126, (byte)(len >> 8), (byte)(len & 0xFF) };
             }
             else
             {
                 header = new byte[10];
-                header[0] = 0x81;
+                header[0] = opcodeByte;
                 header[1] = 127;
                 ulong ulen = (ulong)len;
                 for (int i = 0; i < 8; i++) header[9 - i] = (byte)((ulen >> (8 * i)) & 0xFF);
@@ -465,6 +475,154 @@ namespace iPadTollHost
         private static string _publicDir;
         private static string[] _monitors = new string[0];
         private static readonly CultureInfo _inv = CultureInfo.InvariantCulture;
+
+        // Native DXGI (ddagrab) + NVENC H.264 Streamer
+        private static readonly object _ffmpegLock = new object();
+        private static Process _ffmpegProc;
+        private static byte[] _lastSps;
+        private static byte[] _lastPps;
+
+        private static string FindFfmpeg()
+        {
+            string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
+            if (File.Exists(local)) return local;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string cand = Path.Combine(dir.Trim(), "ffmpeg.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static void StartNvencStream(int monitorIndex, int fps, int bitrateMbps)
+        {
+            lock (_ffmpegLock)
+            {
+                StopNvencStream();
+                string ffmpeg = FindFfmpeg();
+                if (ffmpeg == null)
+                {
+                    Console.Error.WriteLine("[NVENC] ffmpeg.exe nem talalhato (telepitsd: winget install Gyan.FFmpeg).");
+                    foreach (var c in _clients.Keys)
+                    {
+                        if (c.Role == "ipad-video") c.SendText("{\"type\":\"nvenc-error\",\"msg\":\"ffmpeg.exe not found on PC\"}");
+                    }
+                    return;
+                }
+
+                _lastSps = null;
+                _lastPps = null;
+                string args = string.Format(
+                    "-hide_banner -loglevel error -f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse=0 " +
+                    "-c:v h264_nvenc -preset p1 -tune ull -zerolatency 1 -profile:v high -b:v {2}M -maxrate {3}M -bufsize 10M -g {1} -bf 0 -f h264 -",
+                    monitorIndex, fps, bitrateMbps, bitrateMbps + 5);
+
+                var psi = new ProcessStartInfo(ffmpeg, args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                _ffmpegProc = Process.Start(psi);
+                Console.WriteLine("[NVENC] Started: monitor=" + monitorIndex + " fps=" + fps + " bitrate=" + bitrateMbps + "M");
+
+                Task.Run(() => ReadFfmpegStderr(_ffmpegProc));
+                Task.Run(() => StreamAnnexBNals(_ffmpegProc));
+            }
+        }
+
+        private static void StopNvencStream()
+        {
+            lock (_ffmpegLock)
+            {
+                if (_ffmpegProc != null)
+                {
+                    try { if (!_ffmpegProc.HasExited) _ffmpegProc.Kill(); } catch { }
+                    _ffmpegProc = null;
+                }
+            }
+        }
+
+        private static void ReadFfmpegStderr(Process proc)
+        {
+            try
+            {
+                string err;
+                while ((err = proc.StandardError.ReadLine()) != null)
+                {
+                    Console.Error.WriteLine("[FFmpeg] " + err);
+                }
+            }
+            catch { }
+        }
+
+        private static void StreamAnnexBNals(Process proc)
+        {
+            try
+            {
+                Stream stdout = proc.StandardOutput.BaseStream;
+                byte[] buf = new byte[65536];
+                var acc = new List<byte>(262144);
+                int read;
+                while ((read = stdout.Read(buf, 0, buf.Length)) > 0)
+                {
+                    for (int i = 0; i < read; i++) acc.Add(buf[i]);
+                    EmitCompleteNals(acc);
+                }
+            }
+            catch { }
+        }
+
+        private static void EmitCompleteNals(List<byte> acc)
+        {
+            int firstStart = FindStartCode(acc, 0);
+            if (firstStart < 0) return;
+            if (firstStart > 0) acc.RemoveRange(0, firstStart);
+
+            while (true)
+            {
+                int scLen = (acc.Count >= 4 && acc[0] == 0 && acc[1] == 0 && acc[2] == 0 && acc[3] == 1) ? 4 : 3;
+                int next = FindStartCode(acc, scLen);
+                if (next < 0) break;
+
+                int nalLen = next - scLen;
+                if (nalLen > 0)
+                {
+                    byte[] nal = new byte[nalLen];
+                    acc.CopyTo(scLen, nal, 0, nalLen);
+                    int nalType = nal[0] & 0x1F;
+                    if (nalType == 7) _lastSps = nal;
+                    else if (nalType == 8) _lastPps = nal;
+
+                    foreach (var c in _clients.Keys)
+                    {
+                        if (c.Role == "ipad-video") c.SendBinary(nal);
+                    }
+                }
+                acc.RemoveRange(0, next);
+            }
+        }
+
+        private static int FindStartCode(List<byte> data, int startIndex)
+        {
+            int limit = data.Count - 3;
+            for (int i = startIndex; i <= limit; i++)
+            {
+                if (data[i] == 0 && data[i + 1] == 0)
+                {
+                    if (data[i + 2] == 1) return i;
+                    if (i + 3 < data.Count && data[i + 2] == 0 && data[i + 3] == 1) return i;
+                }
+            }
+            return -1;
+        }
 
         private static void Main(string[] args)
         {
@@ -769,10 +927,32 @@ namespace iPadTollHost
                 if (mRole.Success) client.Role = mRole.Groups[1].Value;
                 client.SendText("{\"type\":\"monitors\",\"monitors\":[\"" + string.Join("\",\"", _monitors) + "\"]}");
                 Console.WriteLine("[WS] Registered: " + client.Role);
+                if (client.Role == "ipad-video")
+                {
+                    if (_lastSps != null) client.SendBinary(_lastSps);
+                    if (_lastPps != null) client.SendBinary(_lastPps);
+                }
                 foreach (var c in _clients.Keys)
                 {
                     if (c != client) c.SendText("{\"type\":\"peer-ready\",\"role\":\"" + client.Role + "\"}");
                 }
+            }
+            else if (type == "start-nvenc")
+            {
+                int mon = 0;
+                int fps = 60;
+                int mbps = 30;
+                Match mMon = Regex.Match(raw, "\"monitor\"\\s*:\\s*(\\d+)");
+                Match mFps = Regex.Match(raw, "\"fps\"\\s*:\\s*(\\d+)");
+                Match mMbps = Regex.Match(raw, "\"mbps\"\\s*:\\s*(\\d+)");
+                if (mMon.Success) int.TryParse(mMon.Groups[1].Value, out mon);
+                if (mFps.Success) int.TryParse(mFps.Groups[1].Value, out fps);
+                if (mMbps.Success) int.TryParse(mMbps.Groups[1].Value, out mbps);
+                StartNvencStream(mon, fps, mbps);
+            }
+            else if (type == "stop-nvenc")
+            {
+                StopNvencStream();
             }
             else if (type == "offer" || type == "answer" || type == "ice")
             {

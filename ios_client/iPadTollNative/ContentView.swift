@@ -20,8 +20,10 @@ struct ContentView: View {
     @AppStorage("pcHost") private var pcHost: String = "192.168.1.50"
     @AppStorage("pcPort") private var pcPort: String = "8080"
     @AppStorage("quickKeysLeft") private var quickKeysLeft: Bool = true
+    @AppStorage("useNativeNvenc") private var useNativeNvenc: Bool = true
 
     @State private var connected = false
+    @State private var videoAspect: CGFloat = 16.0 / 9.0
     @State private var statusText = "Nincs csatlakoztatva"
     @State private var monitors: [String] = ["0"]
     @State private var selectedMonitor = 0
@@ -69,6 +71,9 @@ struct ContentView: View {
                         .frame(width: 80)
                 }
 
+                Toggle("Natív PC NVENC stream (böngésző nélkül, ffmpeg kell)", isOn: $useNativeNvenc)
+                    .frame(maxWidth: 360)
+
                 Button("Csatlakozás") {
                     connected = true
                 }
@@ -78,11 +83,27 @@ struct ContentView: View {
             .padding()
         } else {
             ZStack {
-                // Hardware WebRTC video stream scaled/panned with local pinch-zoom
-                WebRTCVideoView(urlString: "http://\(pcHost):\(pcPort)/?videoOnly=1")
+                if useNativeNvenc {
+                    NativeVideoRepresentable(
+                        host: pcHost,
+                        port: Int(pcPort) ?? 8080,
+                        monitor: selectedMonitor,
+                        onError: { err in statusText = err },
+                        onAspect: { asp in
+                            videoAspect = asp
+                            overlayRef?.videoAspectRatio = asp
+                        }
+                    )
                     .scaleEffect(zoomScale, anchor: .center)
                     .offset(panOffset)
                     .ignoresSafeArea()
+                } else {
+                    // Hardware WebRTC video stream scaled/panned with local pinch-zoom
+                    WebRTCVideoView(urlString: "http://\(pcHost):\(pcPort)/?videoOnly=1")
+                        .scaleEffect(zoomScale, anchor: .center)
+                        .offset(panOffset)
+                        .ignoresSafeArea()
+                }
 
                 // Native Apple Pencil Hover, Pressure & Multi-touch overlay
                 PencilOverlayRepresentable(

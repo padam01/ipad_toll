@@ -59,7 +59,7 @@
 
       <label>
         Max bitráta (Mbps)
-        <input id="bitrateInput" type="number" min="3" max="80" value="15" style="width: 90px;" />
+        <input id="bitrateInput" type="number" min="5" max="80" value="30" style="width: 90px;" />
       </label>
 
       <label>
@@ -74,8 +74,8 @@
       <label>
         Kép prioritás
         <select id="hintSelect">
-          <option value="motion" selected>Alacsony késleltetés (motion)</option>
-          <option value="detail">Éles UI szöveg (detail)</option>
+          <option value="detail" selected>Éles UI / Blender szöveg (detail)</option>
+          <option value="motion">Alacsony késleltetés (motion)</option>
         </select>
       </label>
     </div>
@@ -173,6 +173,12 @@
       };
 
       const offer = await pc.createOffer();
+      const kbps = Math.round(maxBitrate / 1000);
+      const minKbps = Math.min(kbps, 15000);
+      const startKbps = Math.min(kbps, 25000);
+      offer.sdp = offer.sdp
+        .replace(/(m=video .*\r\n)/, `$1b=AS:${kbps}\r\n`)
+        .replace(/(a=fmtp:\d+ [^\r\n]+)(\r\n)/g, `$1;x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${kbps}$2`);
       await pc.setLocalDescription(offer);
       ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription }));
       log('WebRTC offer elküldve az iPadnek...');
