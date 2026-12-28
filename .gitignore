@@ -2,6 +2,9 @@
 *.ipa
 *.exe
 Payload/
+publish/
+host/**/bin/
+host/**/obj/
 ios_client/build/
 ios_client/Payload/
 

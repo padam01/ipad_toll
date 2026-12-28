@@ -1,4 +1,4 @@
-name: Build CI (iPadOS IPA + Windows Host)
+name: Build CI (iPadOS IPA + .NET 8 Windows Host)
 
 on:
   push:
@@ -65,13 +65,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile iPadTollPortable.exe
-        shell: cmd
-        run: |
-          %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /platform:x64 /r:System.Drawing.dll /out:iPadTollPortable.exe host\iPadTollHost.cs
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish iPadTollPortable.exe (.NET 8 Single-File)
+        run: dotnet publish host/iPadTollHost/iPadTollHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
 
       - name: Upload Windows host artifact
         uses: actions/upload-artifact@v4
         with:
           name: iPadTollPortable-exe
-          path: iPadTollPortable.exe
+          path: publish/iPadTollPortable.exe

@@ -1,44 +1,58 @@
-# iPad Toll — Natív Wacom / Astropad Studio Mód (Windows + iPadOS)
+# iPad Toll v2.0 — Natív Wacom / Astropad Studio Mód (Windows + iPadOS)
 
-Vezeték nélküli, alacsony késleltetésű képernyőtükrözés és **Apple Pencil (Hover + 240 Hz Nyomás + Dőlés + Barrel Roll + ExpressKeys + Orbit/Zoom)** vezérlés Windows PC-hez (pl. Blenderhez), **böngésző nélkül**.
+Vezeték nélküli (**TLS 1.3 Wi-Fi**) és vezetékes (**USB-C `<1 ms`**) képernyőtükrözés, valamint **240 Hz-es natív Apple Pencil (Hover + Nyomás + Dőlés + Barrel Roll + Pie Menu + ExpressKeys + Numpad)** vezérlés Windows PC-hez (Blender, Krita, Photoshop, ZBrush, CAD), **böngésző és külső FFmpeg nélkül**.
 
-## Főbb funkciók
-- **100% Natív PC + iPadOS kapcsolat:** Nem igényel böngészőt (`iPadTollPortable.exe` ↔ natív iPad app), automatikus újracsatlakozással.
-- **6 számjegyű PIN párosítás & Bonjour LAN felderítés:** A Windows host indításkor kriptográfiailag véletlenszerű **6 számjegyű PIN kódot** generál (elutasítja a böngészős `Origin` kéréseket, és 5 sikertelen kísérlet után bontja a kapcsolatot), valamint hirdeti magát a helyi hálózaton (`_ipadtoll._tcp.local.`), így az iPad app 1 érintéssel megtalálja a PC-t.
-- **Automatikus H.264 videó kaszkád (`ffmpeg`):** `h264_nvenc` (NVIDIA) → `h264_amf` (AMD) → `h264_qsv` (Intel Quick Sync) → `h264_mf` (Windows Media Foundation) → `libx264` (`ultrafast zerolatency`) → beépített `BitBlt+JPEG` (0 letöltéses tartalék, `ffmpeg` nélkül is működik).
-- **Alkalmazáson belüli videó beállítások:** Élőben állítható **FPS (30 / 60 / 120 FPS ProMotion)**, **Bitráta (10–50 Mbps)** és **PC kurzor mutatása** kapcsoló, valamint azonnali monitorváltás.
-- **Apple Pencil natív bevitel:** Valódi lebegtetés (**Hover**), 240 Hz nyomás, dőlés (`tiltX`/`tiltY`), **Apple Pencil Pro Barrel Roll (twist)**, **Wacom nyomásgörbe csúszka**, valamint **Auto / Be / Ki** nyomásmód.
-- **Blender mód-specifikus ExpressKeys (4 oldalra dokkolható, méretezhető 75%–160%):** `Sculpt`, `Object`, `Edit`, `Grease` módok, pillanatnyi `Shift`/`Ctrl`/`Alt` tartás, modális `Méret (F)` és `Erő (Shift+F)` húzás.
-- **Ujjmozdulatok & Apple Pencil gombok:**
-  - *Blender Nézet módban:* `1 ujj húzás`: **Orbit** (`MMB`) · `2 ujj csípés`: **Zoom** · `3 ujj húzás`: **Pan** (`Shift+MMB`)
-  - *Helyi nagyítás (Loupe) módban:* `2 ujj csípés`: helyi vászonnagyítás · `3 ujj húzás`: nagyított vászon eltolása
-  - *Mindkét módban:* `2 ujj koppintás`: `Undo` · `3 ujj koppintás`: `Redo`
-  - Beállításokban: **Rajzolás ujjal és Pencillel is** kapcsoló, Apple Pencil **Dupla koppintás** & **Pro Szorítás (Squeeze)** testreszabás.
-- **Élő telemetria a HUD-on:** Becsült hálózati és feldolgozási késleltetés (`RTT/2 + encode + decode`, ms-ben), aktuális `FPS` és az aktív videó enkóder neve.
+## Újdonságok a v2.0-ban
+- **Nulla-FFmpeg .NET 8 Single-File Windows Host:** Egyetlen önálló `iPadTollPortable.exe` — beépített **DXGI Desktop Duplication** képernyőrögzítéssel és hardveres **Windows MediaFoundation GPU enkódolással** (HEVC / H.264 hardveres MFT → szoftveres MFT → beépített GDI/JPEG `0x02` végső fallback). Nincs külső `ffmpeg.exe` telepítés!
+- **Windows Rendszertálca (System Tray) + QR-kód ablak:** Csendben fut a tálcán (nincs fekete konzolablak; `--console` kapcsolóval opcionális konzol log). Jobb klikk menü: **QR-kód és PIN megjelenítése**, **Enkóder/Minőség infó**, **Indítás a Windows-szal**, **Újraindítás**, **Kilépés**.
+- **QR-kódos TLS 1.3 párosítás + 1-koppintásos újracsatlakozás:** Automatikusan generált ECDSA P-256 tanúsítvány **SHA-256 ujjlenyomat-rögzítéssel** (`wss://`, TLS 1.3), 6 számjegyű CSPRNG PIN, böngészős `Origin` kérések elutasítása (`403`), valamint tartós eszköz-tokenek (egyszeri párosítás után 1 érintéssel csatlakozik PIN nélkül). Bonjour/mDNS (`_ipadtoll._tcp`) LAN felderítés is beépítve.
+- **USB-C vezetékes mód (`usbmuxd`, `<1 ms` RTT):** Ha az iPad USB-C (vagy Lightning) kábellel csatlakozik a PC-hez, a host `UsbmuxdBridge`-e az Apple Mobile Device Service (`127.0.0.1:27015`) segítségével közvetlenül az iPad `8081`-es portjára kapcsolódik — Wi-Fi, PIN és TLS overhead nélkül, zöld `USB-C` jelvénnyel a HUD-on.
+- **Hossz-prefixelt H.264 (`0x03`) / HEVC (`0x04`) videófolyam:** Közvetlen AVCC/HVCC keretezés (megszünteti a 16.7 ms-os Annex-B késleltetést), adaptív bitráta, minőség presetek (**Ultra gyors** / **Kiegyensúlyozott** / **Éles szöveg**), kodek választó (`Auto` / `HEVC` / `H.264`), **30 / 60 / 120 FPS (ProMotion)**, **10–50 Mbps**, **PC kurzor mutatása** és valódi `capToSendMs` + `RTT/2` + `encode` + `decode` telemetria.
+- **Wacom / Astropad Studio ergonómia:**
+  - **240 Hz bináris tollcsomag (`0x10`):** Összes `coalescedTouches` minta egyetlen 24 bájtos/minta bináris keretbe kötegelve (Hover, nyomás, dőlés, Apple Pencil Pro Barrel Roll).
+  - **Interaktív 3 pontos nyomásgörbe-szerkesztő + élő tesztpad** a Beállításokban.
+  - **Dőlés- és forgatás-érzékeny hover gyűrű**, **300 ms tenyérvédelem**, **Zen mód** és 1-koppintásos **Ujj-zár** (Csak Pencil).
+- **Blender & Kreatív munkafolyamat:**
+  - **Radiális (Pie) gyorsmenü:** 8 szeletes kör alakú gyorsmenü Apple Pencil Pro Szorításra (Squeeze), dupla koppintásra vagy HUD gombra (`Undo`, `Redo`, `Méret`, `Erő`, `Grab`, `Smooth`, `Numpad`, `Zen`).
+  - **Felugró Numpad + QWERTY:** Lebegő Blender Numpad (`0-9`, `X/Y/Z`, `G/R/S`, `Tab`, `Esc`, `Num 1/3/7/5/0`) és beépített QWERTY billentyűzet Shift/Ctrl/Alt módosítókkal + Unicode szövegbevitel (`text-input`).
+  - **Testreszabható ExpressKeys + több app-profil:** Beépített **Blender** (Sculpt/Object/Edit/Grease), **Krita**, **Photoshop**, **ZBrush** és **CAD** profilok, plusz szabad makrószerkesztő tetszőleges kombinációkhoz (pl. `Alt+Q`, `Ctrl+B`), `Tap`/`Hold` mód, 4 oldalra dokkolható, 75%–160% méretezés.
+  - **Region Crop („Csak vászon”) mód:** Interaktív kijelölés a monitor egy részére (pl. csak a Blender 3D nézet), szinkronizált videó-kivágással és toll-koordináta leképezéssel + 1-koppintásos teljes képernyő visszaállítással.
+  - **Automatikus iPad képarány:** A stream az iPad képarányára vágódik és kitölti a kijelzőt, fekete csík nélkül.
 
 ## Rendszerkövetelmények
-- **Windows PC:** Windows 10 (1809+) vagy Windows 11 (64-bit; a beépített Windows Ink `InjectSyntheticPointerInput` API-hoz 1809+ szükséges, a .NET Framework 4.x alapból telepítve van).
-- **iPad:** iPadOS **16.4+** (Apple Pencil Pro **Szorítás / Squeeze** és **Barrel Roll** funkciókhoz **iPadOS 17.5+** szükséges).
-- **Fejlesztői fordítás (Mac, opcionális):** **Xcode 15.4+** és **XcodeGen**.
+- **Windows PC:** Windows 10 (**1809+**) vagy Windows 11 (64-bit). Az `iPadTollPortable.exe` önálló (self-contained .NET 8), nem igényel külön .NET runtime-ot vagy FFmpeg-et.
+  - *USB-C módhoz:* **Apple Mobile Device Service** szükséges (települ az ingyenes Microsoft Store-os **Apple Devices** vagy az **iTunes** alkalmazással).
+  - *Forráskódból fordításhoz (opcionális):* **.NET 8 SDK** (`winget install -e --id Microsoft.DotNet.SDK.8`).
+- **iPad:** **iPadOS 16.4+** (Apple Pencil Pro **Szorítás / Squeeze** és **Barrel Roll** funkciókhoz **iPadOS 17.5+** szükséges).
+- **Fejlesztői fordítás (Mac, opcionális):** **Xcode 15.4+ / 16** és **XcodeGen**.
 
 ## Gyors indítás
 1. Töltsd le a [GitHub Releases (legfrissebb verzió)](https://github.com/padam01/ipad_toll/releases/latest) oldalról az `iPadTollNative-unsigned.ipa`, `iPadTollPortable.exe`, `start_fast.bat` (és opcionálisan a `SHA256SUMS.txt` ellenőrző) fájlokat.
-2. **iPad:** Telepítsd az `iPadTollNative-unsigned.ipa`-t **SideStore** / **AltStore** / **Sideloadly** segítségével, és kapcsold be a *Beállítások → Adatvédelem és biztonság → Fejlesztői mód*-ot. Első csatlakozáskor engedélyezd a **Helyi hálózat (Local Network)** hozzáférést.
-3. **Windows PC:** Indítsd el a `start_fast.bat`-ot (ha hiányzik az `ffmpeg`, automatikusan telepíti `winget`-tel; forráskódból futtatva újrafordítja, Release csomagban pedig közvetlenül elindítja a mellékelt `iPadTollPortable.exe`-t).
-   - Opcionális parancssori kapcsolók (`start_fast.bat` továbbítja őket): `--port=8080`, `--pin=123456`, `--no-pin`.
-   - Tiszta kilépés: `Ctrl+C` vagy `Ctrl+Q` (illetve a konzolablak bezárása).
-4. **Csatlakozás:** Az iPad alkalmazásban válaszd ki a **Bonjour** listában megjelenő PC-t (vagy írd be a kiírt LAN IP címet és portot), add meg a konzolban látható **6 számjegyű PIN kódot**, majd koppints a **Csatlakozás** gombra.
+2. **iPad:** Telepítsd az `iPadTollNative-unsigned.ipa`-t **SideStore** / **AltStore** / **Sideloadly** segítségével, kapcsold be a *Beállítások → Adatvédelem és biztonság → Fejlesztői mód*-ot, és engedélyezd a **Helyi hálózat** és **Kamera** (QR-kód) jogosultságokat.
+3. **Windows PC:** Indítsd el a `start_fast.bat`-ot (vagy közvetlenül az `iPadTollPortable.exe`-t). Az alkalmazás elindul a **Windows Rendszertálcán** (jobb klikk → *QR-kód és PIN megjelenítése*).
+   - Opcionális kapcsolók: `--port=8080`, `--pin=123456`, `--console`, `--no-tls` (csak debug célra).
+4. **Csatlakozás:**
+   - **Wi-Fi (TLS 1.3):** Olvasd be a tálcaablakban megjelenő **QR-kódot** az iPad appal (vagy válaszd ki a **Bonjour** listából és add meg a 6 számjegyű PIN-t). Legközelebb a mentett PC 1 érintéssel, PIN nélkül újracsatlakozik.
+   - **USB-C (`<1 ms`):** Dugd össze az iPadet és a PC-t kábellel, nyisd meg az iPad appot — ha az Apple Mobile Device Service fut a PC-n, automatikusan megjelenik és csatlakozik `USB-C` módban.
 5. **Blender:** `Edit > Preferences > Input > Tablet > Tablet API` → **`Windows Ink`**.
 
+## Virtuális 2. kijelző
+Ha az iPadet nem a fő monitor tükrözésére, hanem **önálló 2. rajzmonitorként** szeretnéd használni:
+1. Az iPad HUD-on vagy a Beállításokban kapcsold be a **Virtuális iPad kijelzőt**.
+2. Ha a Windows már lát második/virtuális monitort, a host azt állítja iPad felbontásra. Egyébként megnyit egy beépített iPad felbontású vásznat.
+3. Húzd a Blender vagy a rajzprogram ablakát a második kijelzőre / vászonra. A tálcamenüből ugyanez be- és kikapcsolható.
+
+Opcionálisan telepítheted a nyílt forráskódú **[VirtualDisplayDriver (VDD)](https://github.com/itsmikethetech/Virtual-Display-Driver)** meghajtót is, ha a Windows saját második asztalt szeretnél.
+
 ## Hálózat, Tűzfal és Hibaelhárítás
-- **Windows Defender Tűzfal (TCP `8080`):** Ha az iPad nem találja vagy nem éri el a PC-t, engedélyezd a bejövő TCP `8080` portot a Privát hálózaton (rendszergazdai PowerShell-ben):
+- **Windows Defender Tűzfal (TCP `8080`):** A host induláskor és az iPad csatlakozásakor élőben ellenőrzi a bejövő TCP `8080` szabályt. A tálcamenü **Tűzfal ellenőrzése** / **Tűzfal szabály hozzáadása** pontjaival azonnal diagnosztizálható. Ha Wi-Fi-n az iPad nem éri el a PC-t, engedélyezd a bejövő TCP `8080` portot a Privát hálózaton (rendszergazdai PowerShell-ben):
   ```powershell
   New-NetFirewallRule -DisplayName "iPad Toll Host (TCP 8080)" -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -Action Allow
   ```
   Győződj meg róla, hogy a PC és az iPad ugyanazon a privát Wi-Fi/LAN hálózaton van (AP/kliens izoláció nélkül).
-- **Windows UIPI (Rendszergazdai ablakok):** A Windows *User Interface Privilege Isolation (UIPI)* biztonsági korlátozása miatt, ha a Blender (vagy más célprogram) **Rendszergazdaként** fut, a `start_fast.bat` / `iPadTollPortable.exe` programot is **Rendszergazdaként** kell elindítani, különben a Windows blokkolja a toll-, egér- és billentyűzet-injektálást. Normál módban futó Blenderhez normál felhasználói jogosultság ajánlott.
-- **iPadOS Helyi hálózat (Local Network) engedély:** Ha első indításkor véletlenül elutasítottad a helyi hálózati hozzáférést, kapcsold vissza itt: *Beállítások → Adatvédelem és biztonság → Helyi hálózat → iPad Toll*.
-- **LAN biztonsági megjegyzés:** A 6 számjegyű PIN véd a jogosulatlan csatlakozástól, de a videó- és beviteli adatfolyam helyi `ws://` (titkosítatlan) kapcsolaton utazik. Csak megbízható, privát helyi hálózaton (vagy személyes hotspoton) használd, nyilvános Wi-Fi-n ne.
+- **Windows UIPI (Rendszergazdai ablakok):** A Windows *User Interface Privilege Isolation (UIPI)* korlátozása miatt, ha a Blender (vagy más célprogram) **Rendszergazdaként** fut, az `iPadTollPortable.exe` programot is **Rendszergazdaként** kell elindítani, különben a Windows blokkolja a toll-, egér- és billentyűzet-injektálást (a v2.0 beépített magyar diagnosztikai sávja is figyelmeztet erre).
+- **iPadOS engedélyek:** Ha véletlenül elutasítottad a helyi hálózati vagy kamera hozzáférést, kapcsold vissza: *Beállítások → Adatvédelem és biztonság → Helyi hálózat / Kamera → iPad Toll*.
+- **USB-C hibaelhárítás:** Győződj meg róla, hogy az **Apple Devices** vagy **iTunes** telepítve van (fut az *Apple Mobile Device Service* a `services.msc`-ben), és az iPaden elfogadtad a *„Megbízol ebben a számítógépben?”* kérdést.
 
 ## Licenc
 A projekt az [MIT Licenc](LICENSE) alatt érhető el.
