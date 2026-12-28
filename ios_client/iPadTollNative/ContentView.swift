@@ -439,18 +439,75 @@ struct ExpressKeysBar: View {
     var body: some View {
         Group {
             if isHorizontal {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) { barContent }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        dockAndModeControls
+                        toolModeButtons
+                        modifierButtons
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(modeKeys) { item in
+                            tapButton(item.label, id: "m_\(item.label)", width: 48) {
+                                if item.vks == [0x46] || item.vks == [0x10, 0x46] {
+                                    onModalAdjust(item.vks)
+                                } else {
+                                    onKeyCombo(item.vks)
+                                }
+                            }
+                        }
+                        tapButton("Undo", id: "undo", width: 46) { onKeyCombo([0x11, 0x5A]) }
+                        tapButton("Redo", id: "redo", width: 46) { onKeyCombo([0x11, 0x10, 0x5A]) }
+                        tapButton("+", id: "zp", width: 28) { onWheel(120) }
+                        tapButton("-", id: "zm", width: 28) { onWheel(-120) }
+                    }
                 }
-                .frame(maxWidth: 820)
+                .padding(8)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 7) { barContent }
-                        .padding(8)
+                VStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        dockAndModeControls
+                    }
+
+                    LazyVGrid(columns: [GridItem(.fixed(48), spacing: 5), GridItem(.fixed(48), spacing: 5)], spacing: 5) {
+                        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan, width: 48) {
+                            toolMode = .pen
+                        }
+                        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink, width: 48) {
+                            toolMode = (toolMode == .eraser) ? .pen : .eraser
+                        }
+                        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 48) { down in
+                            toolMode = down ? .middleMouse : .pen
+                        }
+                        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 48) { down in
+                            toolMode = down ? .rightMouse : .pen
+                        }
+                    }
+
+                    HStack(spacing: 4) {
+                        holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10, width: 32)
+                        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11, width: 32)
+                        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12, width: 30)
+                    }
+
+                    Divider().frame(width: 90)
+
+                    LazyVGrid(columns: [GridItem(.fixed(48), spacing: 5), GridItem(.fixed(48), spacing: 5)], spacing: 5) {
+                        ForEach(modeKeys) { item in
+                            tapButton(item.label, id: "m_\(item.label)", width: 48) {
+                                if item.vks == [0x46] || item.vks == [0x10, 0x46] {
+                                    onModalAdjust(item.vks)
+                                } else {
+                                    onKeyCombo(item.vks)
+                                }
+                            }
+                        }
+                        tapButton("Undo", id: "undo", width: 48) { onKeyCombo([0x11, 0x5A]) }
+                        tapButton("Redo", id: "redo", width: 48) { onKeyCombo([0x11, 0x10, 0x5A]) }
+                        tapButton("+", id: "zp", width: 48) { onWheel(120) }
+                        tapButton("-", id: "zm", width: 48) { onWheel(-120) }
+                    }
                 }
-                .frame(maxHeight: 580)
+                .padding(8)
             }
         }
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -462,8 +519,7 @@ struct ExpressKeysBar: View {
     }
 
     @ViewBuilder
-    private var barContent: some View {
-        // Quick Dock Position Switcher
+    private var dockAndModeControls: some View {
         Button {
             haptic()
             withAnimation(.spring(response: 0.25)) {
@@ -472,12 +528,11 @@ struct ExpressKeysBar: View {
         } label: {
             Image(systemName: dockIcon)
                 .font(.system(size: 12, weight: .semibold))
-                .frame(width: 52, height: 26)
+                .frame(width: 34, height: 26)
                 .foregroundColor(.white.opacity(0.9))
         }
         .buttonStyle(ExpressTapButtonStyle(tint: .white))
 
-        // Blender Mode Switcher
         Menu {
             ForEach(BlenderWorkspaceMode.allCases) { mode in
                 Button {
@@ -498,63 +553,34 @@ struct ExpressKeysBar: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .bold))
             }
-            .frame(width: 56, height: 28)
+            .frame(width: 62, height: 26)
             .foregroundColor(.orange)
             .background(Color.orange.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.85), lineWidth: 1.2))
         }
+    }
 
-        // Pen / Mouse modes
-        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan) {
+    @ViewBuilder
+    private var toolModeButtons: some View {
+        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan, width: 46) {
             toolMode = .pen
         }
-        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink) {
+        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink, width: 46) {
             toolMode = (toolMode == .eraser) ? .pen : .eraser
         }
-        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow) { down in
+        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 46) { down in
             toolMode = down ? .middleMouse : .pen
         }
-        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange) { down in
+        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 46) { down in
             toolMode = down ? .rightMouse : .pen
-        }
-
-        barDivider
-
-        // Momentary Modifiers (hold while sculpting/orbiting)
-        holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10)
-        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11)
-        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12)
-
-        barDivider
-
-        // Dynamic Blender Mode Keys
-        ForEach(modeKeys) { item in
-            tapButton(item.label, id: "m_\(item.label)") {
-                if item.vks == [0x46] || item.vks == [0x10, 0x46] {
-                    onModalAdjust(item.vks)
-                } else {
-                    onKeyCombo(item.vks)
-                }
-            }
-        }
-
-        barDivider
-
-        tapButton("Undo", id: "undo") { onKeyCombo([0x11, 0x5A]) }
-        tapButton("Redo", id: "redo") { onKeyCombo([0x11, 0x10, 0x5A]) }
-        HStack(spacing: 4) {
-            tapButton("+", id: "zp", width: 25) { onWheel(120) }
-            tapButton("-", id: "zm", width: 25) { onWheel(-120) }
         }
     }
 
     @ViewBuilder
-    private var barDivider: some View {
-        if isHorizontal {
-            Divider().frame(height: 28)
-        } else {
-            Divider().frame(width: 40)
-        }
+    private var modifierButtons: some View {
+        holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10, width: 40)
+        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11, width: 38)
+        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12, width: 34)
     }
 
     private var dockIcon: String {
@@ -571,7 +597,7 @@ struct ExpressKeysBar: View {
         gen.impactOccurred()
     }
 
-    private func modeButton(title: String, icon: String, active: Bool, tint: Color, action: @escaping () -> Void) -> some View {
+    private func modeButton(title: String, icon: String, active: Bool, tint: Color, width: CGFloat = 54, action: @escaping () -> Void) -> some View {
         Button {
             haptic()
             action()
@@ -581,18 +607,18 @@ struct ExpressKeysBar: View {
                 Text(title).font(.system(size: 10, weight: .bold))
             }
             .foregroundColor(active ? .white : .white.opacity(0.82))
-            .frame(width: 54, height: 38)
+            .frame(width: width, height: 36)
         }
         .buttonStyle(ExpressTapButtonStyle(active: active, tint: tint))
     }
 
-    private func holdModeButton(title: String, icon: String, active: Bool, tint: Color, onChange: @escaping (Bool) -> Void) -> some View {
+    private func holdModeButton(title: String, icon: String, active: Bool, tint: Color, width: CGFloat = 54, onChange: @escaping (Bool) -> Void) -> some View {
         VStack(spacing: 2) {
             Image(systemName: icon).font(.system(size: 13, weight: .semibold))
             Text(title).font(.system(size: 10, weight: .bold))
         }
         .foregroundColor(active ? .white : .white.opacity(0.85))
-        .frame(width: 54, height: 38)
+        .frame(width: width, height: 36)
         .scaleEffect(active ? 0.92 : 1.0)
         .background(
             RoundedRectangle(cornerRadius: 9)
@@ -616,11 +642,11 @@ struct ExpressKeysBar: View {
         )
     }
 
-    private func holdKeyButton(title: String, held: Binding<Bool>, vk: Int) -> some View {
+    private func holdKeyButton(title: String, held: Binding<Bool>, vk: Int, width: CGFloat = 54) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .bold))
+            .font(.system(size: 10, weight: .bold))
             .foregroundColor(held.wrappedValue ? .white : .white.opacity(0.88))
-            .frame(width: 54, height: 30)
+            .frame(width: width, height: 28)
             .scaleEffect(held.wrappedValue ? 0.92 : 1.0)
             .background(
                 RoundedRectangle(cornerRadius: 9)
