@@ -203,7 +203,7 @@ struct ContentView: View {
                     .font(.system(size: 44))
                     .foregroundColor(.cyan)
 
-                Text("iPad Toll v2.1.1 — Wacom / Astropad Mód")
+                Text("iPad Toll v2.1.2 — Wacom / Astropad Mód")
                     .font(.title.bold())
 
                 Text("TLS 1.3 QR Párosítás · USB-C (<1 ms) · HEVC/H.264 · 240Hz Bináris Toll · Pie Menü · Numpad")
@@ -786,9 +786,9 @@ struct ContentView: View {
                     .background(.ultraThinMaterial, in: Capsule())
 
                 if telemetry.latencyMs > 0 || telemetry.fps > 0 {
-                    let codecPart = telemetry.codec.isEmpty ? telemetry.encoder : telemetry.codec.uppercased()
+                    let pathPart = telemetry.activePathLabel
                     let mbpsPart = telemetry.bitrateMbps > 0 ? String(format: " · %.0fM", telemetry.bitrateMbps) : ""
-                    let suffix = codecPart.isEmpty ? mbpsPart : " · \(codecPart)\(mbpsPart)"
+                    let suffix = pathPart.isEmpty ? mbpsPart : " · \(pathPart)\(mbpsPart)"
                     Text("\(telemetry.latencyMs) ms · \(telemetry.fps) FPS\(suffix)")
                         .font(.caption.monospaced().bold())
                         .lineLimit(1)
@@ -1019,13 +1019,14 @@ struct ContentView: View {
 
                     Toggle("PC kurzor mutatása", isOn: $showPcCursor)
 
-                    if !telemetry.encoder.isEmpty || !telemetry.codec.isEmpty {
+                    if !telemetry.activePathLabel.isEmpty {
                         HStack {
                             Text("Aktív kódoló")
                             Spacer()
-                            Text("\(telemetry.codec.uppercased()) · \(telemetry.encoder)")
+                            Text(telemetry.activePathLabel)
                                 .font(.caption.monospaced())
                                 .foregroundColor(.cyan)
+                                .multilineTextAlignment(.trailing)
                         }
                     }
                 }

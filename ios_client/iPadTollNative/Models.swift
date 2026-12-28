@@ -105,6 +105,18 @@ struct StreamTelemetry: Equatable {
     var encoder: String = ""
     var codec: String = ""
     var transport: String = "wifi"
+
+    /// Host encoder name, falling back to the codec when the encoder is still unknown.
+    var activePathLabel: String {
+        let enc = encoder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !enc.isEmpty && enc != "none" { return enc }
+        switch codec.lowercased() {
+        case "h264": return "H.264"
+        case "hevc": return "HEVC"
+        case "jpeg": return "JPEG"
+        default: return codec.uppercased()
+        }
+    }
 }
 
 struct DiagnosticNotice: Identifiable, Equatable {
