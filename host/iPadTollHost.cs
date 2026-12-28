@@ -272,53 +272,48 @@ namespace iPadTollHost
                 POINT pt = MapToMonitor(nx, ny, monitorIndex);
                 uint flags = POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE;
                 uint pVal = 0;
-                int btnChange = 0;
 
                 if (state == "hover")
                 {
-                    if (!_inRange) flags |= POINTER_FLAG_NEW;
                     if (_wasDown)
                     {
                         flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
-                        btnChange = 2; // POINTER_CHANGE_FIRSTBUTTON_UP
                         _wasDown = false;
+                        _inRange = true;
                     }
                     else
                     {
+                        if (!_inRange) flags |= POINTER_FLAG_NEW;
                         flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+                        _inRange = true;
                     }
-                    _inRange = true;
                 }
-                else if (state == "down")
+                else if (state == "down" || (state == "move" && !_wasDown))
                 {
                     if (!_inRange) flags |= POINTER_FLAG_NEW;
                     flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN;
-                    btnChange = 1; // POINTER_CHANGE_FIRSTBUTTON_DOWN
                     _wasDown = true;
                     _inRange = true;
                     pVal = (uint)Math.Max(1, Math.Min(1024, (int)Math.Round(pressure * 1024.0)));
                 }
                 else if (state == "move")
                 {
-                    if (!_inRange) flags |= POINTER_FLAG_NEW;
                     flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE;
-                    _wasDown = true;
-                    _inRange = true;
                     pVal = (uint)Math.Max(1, Math.Min(1024, (int)Math.Round(pressure * 1024.0)));
                 }
                 else if (state == "up")
                 {
+                    if (!_wasDown) return;
                     flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
-                    btnChange = 2; // POINTER_CHANGE_FIRSTBUTTON_UP
                     _wasDown = false;
                     _inRange = true;
                 }
-                else
+                else // "leave"
                 {
+                    if (!_inRange && !_wasDown) return;
                     if (_wasDown)
                     {
                         flags |= POINTER_FLAG_UP;
-                        btnChange = 2;
                         _wasDown = false;
                     }
                     else
@@ -335,13 +330,14 @@ namespace iPadTollHost
                 var info = new POINTER_TYPE_INFO[1];
                 info[0].type = PT_PEN;
                 info[0].penInfo.pointerInfo.pointerType = PT_PEN;
-                info[0].penInfo.pointerInfo.pointerId = 1;
+                info[0].penInfo.pointerInfo.pointerId = 0;
                 info[0].penInfo.pointerInfo.frameId = _frameId++;
                 info[0].penInfo.pointerInfo.pointerFlags = flags;
                 info[0].penInfo.pointerInfo.ptPixelLocation = pt;
                 info[0].penInfo.pointerInfo.ptPixelLocationRaw = pt;
-                info[0].penInfo.pointerInfo.dwTime = unchecked((uint)Environment.TickCount);
-                info[0].penInfo.pointerInfo.ButtonChangeType = btnChange;
+                info[0].penInfo.pointerInfo.dwTime = 0;
+                info[0].penInfo.pointerInfo.PerformanceCount = 0;
+                info[0].penInfo.pointerInfo.ButtonChangeType = 0;
                 info[0].penInfo.penFlags = pFlags;
                 info[0].penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
                 info[0].penInfo.pressure = pVal;
