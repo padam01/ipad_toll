@@ -1,0 +1,82 @@
+name: Build & Attach Release Assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach assets to'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: ios_client
+        run: xcodegen generate
+      - name: Build unsigned .app
+        working-directory: ios_client
+        run: |
+          xcodebuild \
+            -project iPadTollNative.xcodeproj \
+            -scheme iPadTollNative \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+      - name: Package .ipa
+        working-directory: ios_client
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/iPadTollNative.app Payload/
+          zip -r -y iPadTollNative-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa-asset
+          path: ios_client/iPadTollNative-unsigned.ipa
+
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile iPadTollPortable.exe
+        shell: cmd
+        run: |
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /platform:x64 /r:System.Drawing.dll /out:iPadTollPortable.exe host\iPadTollHost.cs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-asset
+          path: iPadTollPortable.exe
+
+  attach-release:
+    needs: [build-ipa, build-win]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipa-asset
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-asset
+          path: dist
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.release.tag_name || inputs.tag || 'v1.0.0' }}"
+          gh release upload "$TAG" dist/iPadTollNative-unsigned.ipa dist/iPadTollPortable.exe start_fast.bat --clobber
