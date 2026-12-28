@@ -183,6 +183,9 @@ namespace iPadTollHost
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int nIndex);
 
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
         private static readonly object _lock = new object();
         private static IntPtr _device = IntPtr.Zero;
         private static uint _frameId = 1;
@@ -190,6 +193,10 @@ namespace iPadTollHost
         private static bool _wasDown = false;
         private static bool _inRange = false;
         private static uint _errCount = 0;
+        private static double _lastPenNx = 0.5;
+        private static double _lastPenNy = 0.5;
+        private static int _lastPenMon = 0;
+        private static bool _hasLastPen = false;
 
         public static void Init()
         {
@@ -253,6 +260,14 @@ namespace iPadTollHost
             lock (_lock)
             {
                 if (_device == IntPtr.Zero || _monitors.Count == 0) return;
+
+                if (state != "leave")
+                {
+                    _lastPenNx = nx;
+                    _lastPenNy = ny;
+                    _lastPenMon = monitorIndex;
+                    _hasLastPen = true;
+                }
 
                 POINT pt = MapToMonitor(nx, ny, monitorIndex);
                 uint flags = POINTER_FLAG_PRIMARY | POINTER_FLAG_CONFIDENCE;
@@ -357,6 +372,7 @@ namespace iPadTollHost
             var inp = new INPUT[1];
             inp[0].type = INPUT_KEYBOARD;
             inp[0].ki.wVk = vk;
+            inp[0].ki.wScan = (ushort)MapVirtualKey(vk, 0);
             inp[0].ki.dwFlags = (isUp ? KEYEVENTF_KEYUP : 0) | (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
@@ -364,24 +380,25 @@ namespace iPadTollHost
         public static void SendKeyCombo(ushort[] vks)
         {
             if (vks == null || vks.Length == 0) return;
-            var inputs = new List<INPUT>(vks.Length * 2);
-            for (int i = 0; i < vks.Length; i++)
+            Task.Run(() =>
             {
-                var inp = new INPUT();
-                inp.type = INPUT_KEYBOARD;
-                inp.ki.wVk = vks[i];
-                inp.ki.dwFlags = IsExtendedKey(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0;
-                inputs.Add(inp);
-            }
-            for (int i = vks.Length - 1; i >= 0; i--)
-            {
-                var inp = new INPUT();
-                inp.type = INPUT_KEYBOARD;
-                inp.ki.wVk = vks[i];
-                inp.ki.dwFlags = KEYEVENTF_KEYUP | (IsExtendedKey(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0);
-                inputs.Add(inp);
-            }
-            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+                if (_hasLastPen)
+                {
+                    SendMouse("move", "", _lastPenNx, _lastPenNy, _lastPenMon, 0);
+                    Thread.Sleep(10);
+                }
+                for (int i = 0; i < vks.Length; i++)
+                {
+                    SendKey(vks[i], false);
+                    Thread.Sleep(15);
+                }
+                Thread.Sleep(25);
+                for (int i = vks.Length - 1; i >= 0; i--)
+                {
+                    SendKey(vks[i], true);
+                    Thread.Sleep(15);
+                }
+            });
         }
 
         public static void SendMouse(string action, string button, double nx, double ny, int monitorIndex, int wheelDelta)
