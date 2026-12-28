@@ -911,6 +911,7 @@ struct ContentView: View {
                 .fixedSize()
             }
         }
+        }
         .background(Color.clear)
     }
 
