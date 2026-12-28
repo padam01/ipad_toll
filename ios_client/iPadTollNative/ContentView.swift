@@ -459,15 +459,15 @@ struct ExpressKeysBar: View {
     var body: some View {
         Group {
             if isHorizontal {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) {
                         dockAndModeControls
                         toolModeButtons
                         modifierButtons
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         ForEach(modeKeys) { item in
-                            tapButton(item.label, id: "m_\(item.label)", width: 48) {
+                            tapButton(item.label, id: "m_\(item.label)", width: 42) {
                                 if item.vks == [0x46] || item.vks == [0x10, 0x46] {
                                     onModalAdjust(item.vks)
                                 } else {
@@ -475,45 +475,47 @@ struct ExpressKeysBar: View {
                                 }
                             }
                         }
-                        tapButton("Undo", id: "undo", width: 46) { onKeyCombo([0x11, 0x5A]) }
-                        tapButton("Redo", id: "redo", width: 46) { onKeyCombo([0x11, 0x10, 0x5A]) }
-                        tapButton("+", id: "zp", width: 28) { onWheel(120) }
-                        tapButton("-", id: "zm", width: 28) { onWheel(-120) }
+                        tapButton("Undo", id: "undo", width: 40) { onKeyCombo([0x11, 0x5A]) }
+                        tapButton("Redo", id: "redo", width: 40) { onKeyCombo([0x11, 0x10, 0x5A]) }
+                        tapButton("+", id: "zp", width: 24) { onWheel(120) }
+                        tapButton("-", id: "zm", width: 24) { onWheel(-120) }
                     }
                 }
-                .padding(8)
+                .padding(6)
+                .fixedSize()
             } else {
-                VStack(spacing: 6) {
-                    HStack(spacing: 5) {
+                VStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         dockAndModeControls
                     }
 
-                    LazyVGrid(columns: [GridItem(.fixed(48), spacing: 5), GridItem(.fixed(48), spacing: 5)], spacing: 5) {
-                        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan, width: 48) {
+                    LazyVGrid(columns: [GridItem(.fixed(40), spacing: 4), GridItem(.fixed(40), spacing: 4)], spacing: 4) {
+                        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan, width: 40) {
                             toolMode = .pen
                         }
-                        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink, width: 48) {
+                        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink, width: 40) {
                             toolMode = (toolMode == .eraser) ? .pen : .eraser
                         }
-                        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 48) { down in
+                        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow, width: 40) { down in
                             toolMode = down ? .middleMouse : .pen
                         }
-                        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 48) { down in
+                        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange, width: 40) { down in
                             toolMode = down ? .rightMouse : .pen
                         }
                     }
+                    .frame(width: 84)
 
-                    HStack(spacing: 4) {
-                        holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10, width: 32)
-                        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11, width: 32)
-                        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12, width: 30)
+                    HStack(spacing: 3) {
+                        holdKeyButton(title: "Shf", held: $shiftHeld, vk: 0x10, width: 26)
+                        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11, width: 27)
+                        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12, width: 25)
                     }
 
-                    Divider().frame(width: 90)
+                    Divider().frame(width: 76)
 
-                    LazyVGrid(columns: [GridItem(.fixed(48), spacing: 5), GridItem(.fixed(48), spacing: 5)], spacing: 5) {
+                    LazyVGrid(columns: [GridItem(.fixed(40), spacing: 4), GridItem(.fixed(40), spacing: 4)], spacing: 4) {
                         ForEach(modeKeys) { item in
-                            tapButton(item.label, id: "m_\(item.label)", width: 48) {
+                            tapButton(item.label, id: "m_\(item.label)", width: 40) {
                                 if item.vks == [0x46] || item.vks == [0x10, 0x46] {
                                     onModalAdjust(item.vks)
                                 } else {
@@ -521,13 +523,15 @@ struct ExpressKeysBar: View {
                                 }
                             }
                         }
-                        tapButton("Undo", id: "undo", width: 48) { onKeyCombo([0x11, 0x5A]) }
-                        tapButton("Redo", id: "redo", width: 48) { onKeyCombo([0x11, 0x10, 0x5A]) }
-                        tapButton("+", id: "zp", width: 48) { onWheel(120) }
-                        tapButton("-", id: "zm", width: 48) { onWheel(-120) }
+                        tapButton("Undo", id: "undo", width: 40) { onKeyCombo([0x11, 0x5A]) }
+                        tapButton("Redo", id: "redo", width: 40) { onKeyCombo([0x11, 0x10, 0x5A]) }
+                        tapButton("+", id: "zp", width: 40) { onWheel(120) }
+                        tapButton("-", id: "zm", width: 40) { onWheel(-120) }
                     }
+                    .frame(width: 84)
                 }
-                .padding(8)
+                .padding(6)
+                .frame(width: 96)
             }
         }
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -547,8 +551,8 @@ struct ExpressKeysBar: View {
             }
         } label: {
             Image(systemName: dockIcon)
-                .font(.system(size: 12, weight: .semibold))
-                .frame(width: 34, height: 26)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 28, height: 24)
                 .foregroundColor(.white.opacity(0.9))
         }
         .buttonStyle(ExpressTapButtonStyle(tint: .white))
@@ -567,16 +571,16 @@ struct ExpressKeysBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 2) {
                 Text(blenderMode.rawValue)
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 7, weight: .bold))
             }
-            .frame(width: 62, height: 26)
+            .frame(width: 52, height: 24)
             .foregroundColor(.orange)
-            .background(Color.orange.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.85), lineWidth: 1.2))
+            .background(Color.orange.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.85), lineWidth: 1.2))
         }
     }
 
