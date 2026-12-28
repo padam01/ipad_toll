@@ -1,56 +1,12 @@
 import UIKit
 
-enum PenToolMode {
-    case pen
-    case eraser
-    case middleMouse
-    case rightMouse
-}
-
-enum PressureMode: String, CaseIterable, Identifiable {
-    case auto = "Automatikus (ajánlott)"
-    case on = "Mindig bekapcsolva"
-    case off = "Kikapcsolva (Fix 100%)"
-
-    var id: String { rawValue }
-}
-
-enum FingerGestureMode: String, CaseIterable, Identifiable {
-    case blenderViewport = "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)"
-    case localLoupe = "Helyi képernyő nagyítás"
-
-    var id: String { rawValue }
-}
-
-enum PencilDoubleTapAction: String, CaseIterable, Identifiable {
-    case toggleEraser = "Radír váltás"
-    case undo = "Visszavonás (Ctrl+Z)"
-    case brushSize = "Ecsetméret (F)"
-    case brushStrength = "Ecseterő (Shift+F)"
-    case toggleOrbit = "Orbit (MMB) váltás"
-    case rightClick = "Jobb klikk"
-    case none = "Kikapcsolva"
-
-    var id: String { rawValue }
-}
-
-enum PencilSqueezeAction: String, CaseIterable, Identifiable {
-    case toggleOrbit = "Orbit (MMB) váltás"
-    case brushSize = "Ecsetméret (F)"
-    case brushStrength = "Ecseterő (Shift+F)"
-    case undo = "Visszavonás (Ctrl+Z)"
-    case toggleEraser = "Radír váltás"
-    case toggleQuickKeys = "ExpressKeys elrejtése/mutatása"
-    case none = "Kikapcsolva"
-
-    var id: String { rawValue }
-}
-
-/// Native UIKit overlay implementing Wacom + Astropad Studio input:
-/// - True Apple Pencil Hover (UIHoverGestureRecognizer)
-/// - 240Hz Pencil pressure/tilt/barrel-roll with configurable pressure curve
+/// Native UIKit overlay implementing Wacom + Astropad Studio v2.0 input:
+/// - True Apple Pencil Hover with tilt & barrel-roll reactive nib indicator
+/// - 240Hz batched 24-byte binary pen frames (`0x10`) with 3-point pressure curve
+/// - 300ms palm rejection after lifting Apple Pencil + 1-tap Finger Lock
 /// - 2-finger logarithmic pinch zoom, 3-finger pan, 2/3-finger tap Undo/Redo
-/// - Apple Pencil double-tap & Pencil Pro squeeze (UIPencilInteraction)
+/// - Apple Pencil double-tap & Pencil Pro squeeze (including Radial Pie Menu)
+/// - TLS 1.3 fingerprint pinning, token auth, and USB-C transport support
 final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
     var onStatusChange: ((String) -> Void)?
     var onMonitorsReceived: (([String]) -> Void)?
@@ -58,23 +14,30 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     var onDoubleTapAction: ((PencilDoubleTapAction) -> Void)?
     var onSqueezeAction: ((PencilSqueezeAction) -> Void)?
     var onAuthFailure: ((String) -> Void)?
+    var onTokenReceived: ((String) -> Void)?
+    var onDiagnostic: ((DiagnosticNotice) -> Void)?
     var onHardwarePressureChanged: ((Bool) -> Void)?
+    weak var usbManager: UsbListenerManager?
 
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let maxWebSocketMessageBytes = 16 * 1024 * 1024
+    private static let palmRejectionWindowSeconds: CFTimeInterval = 0.30
 
     var monitorIndex: Int = 0
     var videoAspectRatio: CGFloat = 16.0 / 9.0
+    var videoFillsScreen: Bool = true
     var toolMode: PenToolMode = .pen {
         didSet { updateCursorStyle() }
     }
     var pressureMode: PressureMode = .auto
-    var pressureGamma: Double = 1.0
+    var pressureCurve: PressureCurveConfig = .linear
     var allowFingerDraw: Bool = false
+    var fingerLocked: Bool = false
     var fingerGestureMode: FingerGestureMode = .blenderViewport
     var doubleTapAction: PencilDoubleTapAction = .toggleEraser
-    var squeezeAction: PencilSqueezeAction = .toggleOrbit
+    var squeezeAction: PencilSqueezeAction = .pieMenu
     private(set) var hardwarePressureSupported: Bool = true
+    private(set) var lastCursorPoint: CGPoint = .zero
 
     private(set) var zoomScale: CGFloat = 1.0
     private(set) var panOffset: CGSize = .zero
@@ -84,6 +47,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private var isBlenderPanShiftHeld = false
     private var isOneFingerOrbitActive = false
     private var lastMultiTouchTime: CFTimeInterval = 0
+    private var lastPencilLiftTime: CFTimeInterval = 0
+    private var lastPenTimestamp: CFTimeInterval = 0
 
     private weak var oneFingerPanRef: UIPanGestureRecognizer?
     private weak var pinchRef: UIPinchGestureRecognizer?
@@ -104,34 +69,46 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     private var isPenActiveOnHost = false
     private var lastSentPoint: CGPoint = .zero
 
-    // WebSocket & reconnect state (main queue)
+    // Connection & reconnect state (main queue)
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
+    private var activeTransport: ConnectionTransport = .wifi
     private var activeHost: String = ""
     private var activePort: Int = 8080
     private var activePin: String = ""
+    private var activeToken: String = ""
+    private var activeDeviceId: String = ""
+    private var activeFingerprint: String = ""
+    private var activeUseTLS: Bool = true
     private var hasConfigured = false
     private var isConnected = false
     private var shouldReconnect = false
     private var authFailed = false
+    private var triedTokenAuth = false
     private var reconnectAttempt = 0
     private var reconnectWorkItem: DispatchWorkItem?
     private var inFlightSendCount = 0
     private static let maxInFlightSends = 64
 
     private let hoverRing: UIView = {
-        let v = UIView(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
-        v.layer.cornerRadius = 14
+        let v = UIView(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
+        v.layer.cornerRadius = 15
         v.layer.borderWidth = 1.75
         v.layer.borderColor = UIColor.systemCyan.cgColor
         v.backgroundColor = UIColor.systemCyan.withAlphaComponent(0.12)
         v.isUserInteractionEnabled = false
         v.isHidden = true
 
-        let centerDot = UIView(frame: CGRect(x: 12, y: 12, width: 4, height: 4))
+        let centerDot = UIView(frame: CGRect(x: 13, y: 13, width: 4, height: 4))
         centerDot.layer.cornerRadius = 2
         centerDot.backgroundColor = UIColor.white
         v.addSubview(centerDot)
+
+        // Orientation notch for Pencil tilt & barrel-roll feedback
+        let rollTick = UIView(frame: CGRect(x: 14, y: 1, width: 2, height: 7))
+        rollTick.layer.cornerRadius = 1
+        rollTick.backgroundColor = UIColor.white.withAlphaComponent(0.9)
+        v.addSubview(rollTick)
         return v
     }()
 
@@ -214,9 +191,29 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         addInteraction(pencilInteraction)
     }
 
-    // MARK: - UIGestureRecognizerDelegate
+    // MARK: - Palm Rejection & Gesture Delegate
+
+    private var isWithinPalmRejectionWindow: Bool {
+        if activeTouch?.type == .pencil { return true }
+        return (CACurrentMediaTime() - lastPencilLiftTime) < Self.palmRejectionWindowSeconds
+    }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        let isFingerGesture = (gestureRecognizer === pinchRef)
+            || (gestureRecognizer === oneFingerPanRef)
+            || (gestureRecognizer === threeFingerPanRef)
+            || (gestureRecognizer === twoFingerTapRef)
+            || (gestureRecognizer === threeFingerTapRef)
+
+        if isFingerGesture {
+            if fingerLocked {
+                return false
+            }
+            if isWithinPalmRejectionWindow {
+                return false
+            }
+        }
+
         if gestureRecognizer === oneFingerPanRef {
             return isModalAdjust || (!allowFingerDraw && fingerGestureMode == .blenderViewport)
         }
@@ -263,6 +260,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard !fingerLocked else { return }
         lastMultiTouchTime = CACurrentMediaTime()
         if isOneFingerOrbitActive {
             sendMouse(action: "up", button: "middle", point: recognizer.location(in: self))
@@ -330,7 +328,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return
         }
 
-        guard !allowFingerDraw, fingerGestureMode == .blenderViewport else { return }
+        guard !fingerLocked, !allowFingerDraw, fingerGestureMode == .blenderViewport else { return }
         if (pinchRef?.state == .began || pinchRef?.state == .changed) ||
            (threeFingerPanRef?.state == .began || threeFingerPanRef?.state == .changed) ||
            (CACurrentMediaTime() - lastMultiTouchTime < 0.22) {
@@ -360,6 +358,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handleThreeFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        guard !fingerLocked else { return }
         lastMultiTouchTime = CACurrentMediaTime()
         let loc = recognizer.location(in: self)
         if isOneFingerOrbitActive {
@@ -406,10 +405,12 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     }
 
     @objc private func handleUndoTap() {
+        guard !fingerLocked, !isWithinPalmRejectionWindow else { return }
         sendKeyCombo([0x11, 0x5A]) // Ctrl + Z
     }
 
     @objc private func handleRedoTap() {
+        guard !fingerLocked, !isWithinPalmRejectionWindow else { return }
         sendKeyCombo([0x11, 0x10, 0x5A]) // Ctrl + Shift + Z
     }
 
@@ -427,24 +428,60 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
-    // MARK: - WebSocket & Reconnect
+    // MARK: - WebSocket, USB-C & Reconnect
 
-    func updateConnection(host: String, port: Int, pin: String) {
-        if hasConfigured && activeHost == host && activePort == port && activePin == pin {
+    func updateConnection(
+        transport: ConnectionTransport,
+        host: String,
+        port: Int,
+        pin: String,
+        token: String,
+        deviceId: String,
+        fingerprint: String,
+        useTLS: Bool
+    ) {
+        if hasConfigured
+            && activeTransport == transport
+            && activeHost == host
+            && activePort == port
+            && activePin == pin
+            && activeFingerprint == fingerprint
+            && activeUseTLS == useTLS {
+            if !token.isEmpty { activeToken = token }
             return
         }
+
+        activeTransport = transport
         activeHost = host
         activePort = port
         activePin = pin
+        if !token.isEmpty { activeToken = token }
+        activeDeviceId = deviceId
+        activeFingerprint = fingerprint
+        activeUseTLS = useTLS
         hasConfigured = true
         authFailed = false
         reconnectAttempt = 0
         shouldReconnect = true
-        openSocket()
+
+        if transport == .usb {
+            teardownSocketImmediate()
+            isConnected = true
+            onStatusChange?("USB-C Wacom Mód Aktív")
+            sendJSON(["type": "register", "role": "ipad-pen"])
+        } else {
+            openSocket()
+        }
+    }
+
+    func ingestExternalControlMessage(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleServerMessage(text)
+        }
     }
 
     func handleForegroundResume() {
-        guard shouldReconnect, !authFailed, webSocketTask == nil else { return }
+        guard activeTransport == .wifi, shouldReconnect, !authFailed, webSocketTask == nil else { return }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         openSocket()
@@ -458,6 +495,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
         let hadConnection = isConnected
         releaseAllInputs(sendToHost: hadConnection)
+
+        if activeTransport == .usb {
+            isConnected = false
+            return
+        }
 
         let oldTask = webSocketTask
         let oldSession = urlSession
@@ -483,10 +525,19 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         teardownSocketImmediate()
 
         let trimmedHost = activeHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scheme = activeUseTLS ? "wss" : "ws"
         guard !trimmedHost.isEmpty,
               (1...65535).contains(activePort),
-              let url = URL(string: "ws://\(trimmedHost):\(activePort)") else {
+              let url = URL(string: "\(scheme)://\(trimmedHost):\(activePort)") else {
             onStatusChange?("Érvénytelen PC cím vagy port")
+            return
+        }
+
+        if activeUseTLS && TLSPinning.normalize(activeFingerprint).isEmpty {
+            authFailed = true
+            shouldReconnect = false
+            onStatusChange?("TLS ujjlenyomat hiányzik — olvasd be a QR-kódot!")
+            onAuthFailure?("TLS ujjlenyomat hiányzik")
             return
         }
 
@@ -499,6 +550,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         urlSession = session
         webSocketTask = task
         isConnected = false
+        triedTokenAuth = false
         inFlightSendCount = 0
 
         task.resume()
@@ -519,7 +571,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         releaseAllInputs(sendToHost: false)
         teardownSocketImmediate()
 
-        guard shouldReconnect, !authFailed else { return }
+        guard shouldReconnect, !authFailed, activeTransport == .wifi else { return }
 
         let delay = min(8.0, pow(2.0, Double(reconnectAttempt)))
         reconnectAttempt = min(reconnectAttempt + 1, 10)
@@ -527,11 +579,42 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
         reconnectWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.shouldReconnect, !self.authFailed else { return }
+            guard let self, self.shouldReconnect, !self.authFailed, self.activeTransport == .wifi else { return }
             self.openSocket()
         }
         reconnectWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func sendAuth() {
+        if !activeToken.isEmpty && !triedTokenAuth {
+            triedTokenAuth = true
+            sendJSON([
+                "type": "auth",
+                "token": activeToken,
+                "deviceId": activeDeviceId
+            ])
+        } else {
+            sendJSON([
+                "type": "auth",
+                "pin": activePin,
+                "deviceId": activeDeviceId,
+                "deviceName": "iPad"
+            ])
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        TLSPinning.handleChallenge(
+            challenge,
+            expectedFingerprint: activeFingerprint,
+            useTLS: activeUseTLS,
+            completionHandler: completionHandler
+        )
     }
 
     func urlSession(
@@ -541,7 +624,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     ) {
         guard session === self.urlSession, webSocketTask === self.webSocketTask else { return }
         onStatusChange?("Hitelesítés...")
-        sendJSON(["type": "auth", "pin": activePin])
+        sendAuth()
     }
 
     func urlSession(
@@ -560,6 +643,16 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         didCompleteWithError error: Error?
     ) {
         guard session === self.urlSession, task === self.webSocketTask else { return }
+        if let err = error as NSError?,
+           err.domain == NSURLErrorDomain,
+           (err.code == NSURLErrorCancelled || err.code == NSURLErrorServerCertificateUntrusted),
+           activeUseTLS, !authFailed, shouldReconnect {
+            authFailed = true
+            shouldReconnect = false
+            onStatusChange?("TLS tanúsítvány eltérés")
+            onAuthFailure?("TLS tanúsítvány eltérés")
+            return
+        }
         if error != nil {
             scheduleReconnect(status: "WS hiba")
         }
@@ -596,10 +689,20 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             isConnected = true
             authFailed = false
             reconnectAttempt = 0
-            onStatusChange?("Wacom Mód Aktív")
+            if let token = (json["token"] as? String) ?? (json["deviceToken"] as? String),
+               !token.isEmpty, token != "usb" {
+                activeToken = token
+                onTokenReceived?(token)
+            }
+            onStatusChange?(activeTransport == .usb ? "USB-C Wacom Mód Aktív" : "Wacom Mód Aktív")
             sendJSON(["type": "register", "role": "ipad-pen"])
 
         case "auth-fail":
+            if triedTokenAuth && !activePin.isEmpty {
+                activeToken = ""
+                sendAuth()
+                return
+            }
             authFailed = true
             shouldReconnect = false
             isConnected = false
@@ -611,6 +714,18 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         case "monitors":
             if let mons = json["monitors"] as? [String] {
                 onMonitorsReceived?(mons)
+            }
+
+        case "virtual-display":
+            if let mons = json["monitors"] as? [String] {
+                onMonitorsReceived?(mons)
+            }
+
+        case "diagnostic":
+            let code = (json["code"] as? String) ?? "info"
+            let msg = (json["msg"] as? String) ?? ""
+            if !msg.isEmpty {
+                onDiagnostic?(DiagnosticNotice(code: code, message: msg))
             }
 
         default:
@@ -626,9 +741,17 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
                 sendRawText(mouseCsv(action: "up", button: button, point: lastSentPoint))
             }
             if isPenActiveOnHost {
-                let (nx, ny) = mapPointToNormalized(lastSentPoint)
-                sendRawText(String(format: "p,leave,%.4f,%.4f,0.0000,0,0,0,0,%d,0",
-                                   locale: Self.posixLocale, nx, ny, monitorIndex))
+                let sample = makePenSample(
+                    state: 4, // leave
+                    point: lastSentPoint,
+                    pressure: 0,
+                    tiltXDeg: 0,
+                    tiltYDeg: 0,
+                    twistDeg: 0,
+                    mode: .pen,
+                    isFinger: false
+                )
+                sendBinaryPenBatch([sample], droppable: false)
             }
             var keysToRelease = expressHeldKeys
             if isBlenderPanShiftHeld {
@@ -657,12 +780,23 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         let loc = recognizer.location(in: self)
+        lastCursorPoint = loc
 
         if recognizer.state == .ended || recognizer.state == .cancelled {
             if !isContact {
                 updateCursor(at: loc, contact: false, visible: false, scale: 1.0)
                 if toolMode == .pen || toolMode == .eraser {
-                    sendPen(state: "leave", point: loc, pressure: 0, tiltX: 0, tiltY: 0, twist: 0, mode: toolMode)
+                    let sample = makePenSample(
+                        state: 4, // leave
+                        point: loc,
+                        pressure: 0,
+                        tiltXDeg: 0,
+                        tiltYDeg: 0,
+                        twistDeg: 0,
+                        mode: toolMode,
+                        isFinger: false
+                    )
+                    sendBinaryPenBatch([sample], droppable: false)
                 }
             }
             return
@@ -671,27 +805,50 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         hasSeenHover = true
         if isContact { return }
 
-        var tiltX = 0
-        var tiltY = 0
-        var twist = 0
+        var tiltXDeg: CGFloat = 0
+        var tiltYDeg: CGFloat = 0
+        var twistDeg: CGFloat = 0
         var zScale: CGFloat = 1.0
+        var altitude: CGFloat = .pi / 2.0
+        var azimuth: CGFloat = 0
+        var rollRad: CGFloat = 0
+
         if #available(iOS 16.4, *) {
-            let az = recognizer.azimuthAngle(in: self)
-            let alt = recognizer.altitudeAngle
-            (tiltX, tiltY) = computeTilt(altitude: alt, azimuth: az)
-            zScale = 0.75 + min(0.6, recognizer.zOffset * 0.6)
+            azimuth = recognizer.azimuthAngle(in: self)
+            altitude = recognizer.altitudeAngle
+            (tiltXDeg, tiltYDeg) = computeTiltDegrees(altitude: altitude, azimuth: azimuth)
+            zScale = 0.78 + min(0.55, recognizer.zOffset * 0.55)
         }
         if #available(iOS 17.5, *) {
-            twist = Int((recognizer.rollAngle * 180.0 / .pi).rounded())
+            rollRad = recognizer.rollAngle
+            twistDeg = normalizeDegrees360(rollRad * 180.0 / .pi)
         }
 
         switch recognizer.state {
         case .began, .changed:
-            updateCursor(at: loc, contact: false, visible: true, scale: zScale)
+            updateTiltRollCursor(
+                at: loc,
+                contact: false,
+                visible: true,
+                baseScale: zScale,
+                altitude: altitude,
+                azimuth: azimuth,
+                rollAngle: rollRad
+            )
             if toolMode == .middleMouse || toolMode == .rightMouse {
                 sendMouse(action: "move", button: "", point: loc)
             } else {
-                sendPen(state: "hover", point: loc, pressure: 0, tiltX: tiltX, tiltY: tiltY, twist: twist, mode: toolMode)
+                let sample = makePenSample(
+                    state: 0, // hover
+                    point: loc,
+                    pressure: 0,
+                    tiltXDeg: tiltXDeg,
+                    tiltYDeg: tiltYDeg,
+                    twistDeg: twistDeg,
+                    mode: toolMode,
+                    isFinger: false
+                )
+                sendBinaryPenBatch([sample], droppable: true)
             }
         default:
             break
@@ -710,7 +867,17 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         } else if mode == .rightMouse {
             sendMouse(action: "up", button: "right", point: loc)
         } else {
-            sendPen(state: "leave", point: loc, pressure: 0, tiltX: 0, tiltY: 0, twist: 0, mode: mode)
+            let sample = makePenSample(
+                state: 4, // leave
+                point: loc,
+                pressure: 0,
+                tiltXDeg: 0,
+                tiltYDeg: 0,
+                twistDeg: 0,
+                mode: mode,
+                isFinger: prev.type != .pencil
+            )
+            sendBinaryPenBatch([sample], droppable: false)
         }
         activeTouch = nil
         activeStrokeMode = nil
@@ -727,7 +894,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
                 cancelExistingTouchForPencilTakeover()
             }
             candidate = pencil
-        } else if activeTouch == nil, allowFingerDraw, let finger = touches.first(where: { $0.type == .direct }) {
+        } else if activeTouch == nil,
+                  allowFingerDraw,
+                  !fingerLocked,
+                  !isWithinPalmRejectionWindow,
+                  let finger = touches.first(where: { $0.type == .direct }) {
             candidate = finger
         } else {
             return
@@ -740,7 +911,8 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         isContact = true
 
         let loc = touch.preciseLocation(in: self)
-        updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
+        lastCursorPoint = loc
+        updateCursor(at: loc, contact: true, visible: true, scale: 0.72)
 
         if activeStrokeIsModal {
             sendMouse(action: "move", button: "", point: loc)
@@ -757,37 +929,73 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return
         }
 
-        let (tx, ty) = contactTilt(for: touch)
-        let twist = contactTwist(for: touch)
+        let (tx, ty) = contactTiltDegrees(for: touch)
+        let twist = contactTwistDegrees(for: touch)
         let p = curvedPressure(touch)
-        sendPen(state: "down", point: loc, pressure: p, tiltX: tx, tiltY: ty, twist: twist, mode: mode)
+        let sample = makePenSample(
+            state: 1, // down
+            point: loc,
+            pressure: p,
+            tiltXDeg: tx,
+            tiltYDeg: ty,
+            twistDeg: twist,
+            mode: mode,
+            isFinger: touch.type != .pencil
+        )
+        sendBinaryPenBatch([sample], droppable: false)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
         let mode = activeStrokeMode ?? toolMode
+        let latestLoc = touch.preciseLocation(in: self)
+        lastCursorPoint = latestLoc
 
         if activeStrokeIsModal || mode == .middleMouse || mode == .rightMouse {
-            let loc = touch.preciseLocation(in: self)
-            updateCursor(at: loc, contact: true, visible: true, scale: 0.7)
-            sendMouse(action: "move", button: "", point: loc)
+            updateCursor(at: latestLoc, contact: true, visible: true, scale: 0.72)
+            sendMouse(action: "move", button: "", point: latestLoc)
             return
         }
 
         let list = event?.coalescedTouches(for: touch) ?? [touch]
+        var batch: [BinaryPenSample] = []
+        batch.reserveCapacity(min(32, list.count))
+
         for t in list {
             let loc = t.preciseLocation(in: self)
-            let (tx, ty) = contactTilt(for: t)
-            let twist = contactTwist(for: t)
+            let (tx, ty) = contactTiltDegrees(for: t)
+            let twist = contactTwistDegrees(for: t)
             let p = curvedPressure(t)
-            sendPen(state: "move", point: loc, pressure: p, tiltX: tx, tiltY: ty, twist: twist, mode: mode)
+            batch.append(
+                makePenSample(
+                    state: 2, // move
+                    point: loc,
+                    pressure: p,
+                    tiltXDeg: tx,
+                    tiltYDeg: ty,
+                    twistDeg: twist,
+                    mode: mode,
+                    isFinger: t.type != .pencil
+                )
+            )
+            if batch.count == 32 {
+                sendBinaryPenBatch(batch, droppable: true)
+                batch.removeAll(keepingCapacity: true)
+            }
         }
+        if !batch.isEmpty {
+            sendBinaryPenBatch(batch, droppable: true)
+        }
+
         // Update CoreAnimation cursor ring once per frame, outside the 240Hz coalesced loop.
-        updateCursor(at: touch.preciseLocation(in: self), contact: true, visible: true, scale: 0.7)
+        updateCursor(at: latestLoc, contact: true, visible: true, scale: 0.72)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
+        if touch.type == .pencil {
+            lastPencilLiftTime = CACurrentMediaTime()
+        }
         let mode = activeStrokeMode ?? toolMode
         let wasModal = activeStrokeIsModal || isModalAdjust
         activeTouch = nil
@@ -796,6 +1004,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         isContact = false
 
         let loc = touch.preciseLocation(in: self)
+        lastCursorPoint = loc
         let keepHoverVisible = (touch.type == .pencil && hasSeenHover)
         updateCursor(at: loc, contact: false, visible: keepHoverVisible, scale: 1.0)
 
@@ -817,13 +1026,26 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             return
         }
 
-        let (tx, ty) = contactTilt(for: touch)
-        let twist = contactTwist(for: touch)
-        sendPen(state: "up", point: loc, pressure: 0, tiltX: tx, tiltY: ty, twist: twist, mode: mode)
+        let (tx, ty) = contactTiltDegrees(for: touch)
+        let twist = contactTwistDegrees(for: touch)
+        let sample = makePenSample(
+            state: 3, // up
+            point: loc,
+            pressure: 0,
+            tiltXDeg: tx,
+            tiltYDeg: ty,
+            twistDeg: twist,
+            mode: mode,
+            isFinger: touch.type != .pencil
+        )
+        sendBinaryPenBatch([sample], droppable: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activeTouch, touches.contains(touch) else { return }
+        if touch.type == .pencil {
+            lastPencilLiftTime = CACurrentMediaTime()
+        }
         let mode = activeStrokeMode ?? toolMode
         let wasModal = activeStrokeIsModal || isModalAdjust
         activeTouch = nil
@@ -835,7 +1057,6 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         updateCursor(at: loc, contact: false, visible: false, scale: 1.0)
 
         if wasModal {
-            // Cancel modal adjustment without sending left-click confirm.
             isModalAdjust = false
             updateCursorStyle()
             onStatusChange?("Wacom Mód Aktív")
@@ -847,7 +1068,17 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         } else if mode == .rightMouse {
             sendMouse(action: "up", button: "right", point: loc)
         } else {
-            sendPen(state: "leave", point: loc, pressure: 0, tiltX: 0, tiltY: 0, twist: 0, mode: mode)
+            let sample = makePenSample(
+                state: 4, // leave
+                point: loc,
+                pressure: 0,
+                tiltXDeg: 0,
+                tiltYDeg: 0,
+                twistDeg: 0,
+                mode: mode,
+                isFinger: touch.type != .pencil
+            )
+            sendBinaryPenBatch([sample], droppable: false)
         }
     }
 
@@ -874,38 +1105,42 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
             }
             updateHardwarePressureSupport(true)
             let raw = min(1.0, max(0.001, touch.force / touch.maximumPossibleForce))
-            return pow(raw, CGFloat(pressureGamma))
+            return pressureCurve.evaluate(raw)
         }
 
-        // Finger (.direct) touch: do not clobber hardwarePressureSupported.
         if pressureMode == .auto {
             return 1.0
         }
 
-        // PressureMode.on: apply force curve for any touch reporting maximumPossibleForce > 0.
         guard touch.maximumPossibleForce > 0 else { return 1.0 }
         let raw = min(1.0, max(0.001, touch.force / touch.maximumPossibleForce))
-        return pow(raw, CGFloat(pressureGamma))
+        return pressureCurve.evaluate(raw)
     }
 
-    private func contactTilt(for touch: UITouch) -> (Int, Int) {
+    private func contactTiltDegrees(for touch: UITouch) -> (CGFloat, CGFloat) {
         guard touch.type == .pencil else { return (0, 0) }
-        return computeTilt(altitude: touch.altitudeAngle, azimuth: touch.azimuthAngle(in: self))
+        return computeTiltDegrees(altitude: touch.altitudeAngle, azimuth: touch.azimuthAngle(in: self))
     }
 
-    private func contactTwist(for touch: UITouch) -> Int {
+    private func contactTwistDegrees(for touch: UITouch) -> CGFloat {
         guard touch.type == .pencil else { return 0 }
         if #available(iOS 17.5, *) {
-            return Int((touch.rollAngle * 180.0 / .pi).rounded())
+            return normalizeDegrees360(touch.rollAngle * 180.0 / .pi)
         }
         return 0
     }
 
-    private func computeTilt(altitude: CGFloat, azimuth: CGFloat) -> (Int, Int) {
+    private func normalizeDegrees360(_ deg: CGFloat) -> CGFloat {
+        var d = deg.truncatingRemainder(dividingBy: 360.0)
+        if d < 0 { d += 360.0 }
+        return d
+    }
+
+    private func computeTiltDegrees(altitude: CGFloat, azimuth: CGFloat) -> (CGFloat, CGFloat) {
         let zenith = max(0, min(.pi / 2.0 - 0.001, (.pi / 2.0) - altitude))
         let tx = atan(tan(zenith) * cos(azimuth)) * 180.0 / .pi
         let ty = atan(tan(zenith) * sin(azimuth)) * 180.0 / .pi
-        return (Int(tx.rounded()), Int(ty.rounded()))
+        return (max(-90, min(90, tx)), max(-90, min(90, ty)))
     }
 
     private func updateCursorStyle() {
@@ -932,6 +1167,31 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         }
     }
 
+    private func updateTiltRollCursor(
+        at point: CGPoint,
+        contact: Bool,
+        visible: Bool,
+        baseScale: CGFloat,
+        altitude: CGFloat,
+        azimuth: CGFloat,
+        rollAngle: CGFloat
+    ) {
+        hoverRing.isHidden = !visible
+        hoverRing.center = point
+        // Elongate hover ring proportionally to tilt zenith and rotate with azimuth/roll
+        let tiltSquash = max(0.55, min(1.0, sin(altitude)))
+        let rotation = rollAngle != 0 ? rollAngle : azimuth
+        let transform = CGAffineTransform(rotationAngle: rotation)
+            .scaledBy(x: baseScale / tiltSquash, y: baseScale * tiltSquash)
+        hoverRing.transform = transform
+        if contact {
+            hoverRing.layer.borderColor = UIColor.systemGreen.cgColor
+            hoverRing.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.35)
+        } else {
+            updateCursorStyle()
+        }
+    }
+
     private func mapPointToNormalized(_ point: CGPoint) -> (CGFloat, CGFloat) {
         let sw = max(1, bounds.width)
         let sh = max(1, bounds.height)
@@ -944,7 +1204,19 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
         let stageRatio = sw / sh
         let rx: CGFloat, ry: CGFloat, rw: CGFloat, rh: CGFloat
-        if videoAspectRatio > stageRatio {
+        if videoFillsScreen {
+            if videoAspectRatio > stageRatio {
+                rh = sh
+                rw = sh * videoAspectRatio
+                rx = (sw - rw) / 2.0
+                ry = 0
+            } else {
+                rw = sw
+                rh = sw / videoAspectRatio
+                rx = 0
+                ry = (sh - rh) / 2.0
+            }
+        } else if videoAspectRatio > stageRatio {
             rw = sw
             rh = sw / videoAspectRatio
             rx = 0
@@ -961,34 +1233,80 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         return (nx, ny)
     }
 
+    private func makePenSample(
+        state: UInt8,
+        point: CGPoint,
+        pressure: CGFloat,
+        tiltXDeg: CGFloat,
+        tiltYDeg: CGFloat,
+        twistDeg: CGFloat,
+        mode: PenToolMode,
+        isFinger: Bool
+    ) -> BinaryPenSample {
+        let (nx, ny) = mapPointToNormalized(point)
+        let now = CACurrentMediaTime()
+        let deltaMs: UInt16
+        if lastPenTimestamp > 0 {
+            let ms = Int(((now - lastPenTimestamp) * 1000.0).rounded())
+            deltaMs = UInt16(max(0, min(65535, ms)))
+        } else {
+            deltaMs = 0
+        }
+        lastPenTimestamp = now
+        lastSentPoint = point
+        isPenActiveOnHost = (state != 4)
+
+        var flags: UInt8 = 0
+        if mode == .eraser { flags |= 0x01 }
+        if isFinger { flags |= 0x04 }
+
+        let txScaled = Int16(max(-9000, min(9000, Int((tiltXDeg * 100.0).rounded()))))
+        let tyScaled = Int16(max(-9000, min(9000, Int((tiltYDeg * 100.0).rounded()))))
+        let twScaled = UInt16(max(0, min(3599, Int((twistDeg * 10.0).rounded()))))
+
+        return BinaryPenSample(
+            state: state,
+            flags: flags,
+            monitor: UInt8(max(0, min(255, monitorIndex))),
+            nx: Float32(nx),
+            ny: Float32(ny),
+            pressure: Float32(pressure),
+            tiltX: txScaled,
+            tiltY: tyScaled,
+            twist: twScaled,
+            deltaMs: deltaMs
+        )
+    }
+
+    private func sendBinaryPenBatch(_ samples: [BinaryPenSample], droppable: Bool) {
+        guard isConnected, !samples.isEmpty, bounds.width > 0, bounds.height > 0 else { return }
+        if droppable && activeTransport == .wifi && inFlightSendCount >= Self.maxInFlightSends {
+            return
+        }
+        let payload = BinaryPenSample.encodeBatch(samples)
+        if activeTransport == .usb {
+            usbManager?.sendBinary(payload)
+            return
+        }
+        guard let task = webSocketTask else { return }
+        inFlightSendCount += 1
+        task.send(.data(payload)) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.inFlightSendCount = max(0, self.inFlightSendCount - 1)
+                if error != nil, task === self.webSocketTask {
+                    self.scheduleReconnect(status: "WS küldési hiba")
+                }
+            }
+        }
+    }
+
     private func mouseCsv(action: String, button: String, point: CGPoint) -> String {
         let (nx, ny) = mapPointToNormalized(point)
         if action == "move" {
             return String(format: "m,move,%.4f,%.4f,%d", locale: Self.posixLocale, nx, ny, monitorIndex)
         }
         return String(format: "m,%@,%@,%.4f,%.4f,%d", locale: Self.posixLocale, action, button, nx, ny, monitorIndex)
-    }
-
-    private func sendPen(
-        state: String,
-        point: CGPoint,
-        pressure: CGFloat,
-        tiltX: Int,
-        tiltY: Int,
-        twist: Int,
-        mode: PenToolMode
-    ) {
-        guard isConnected, bounds.width > 0, bounds.height > 0 else { return }
-        lastSentPoint = point
-        isPenActiveOnHost = (state != "leave")
-        let (nx, ny) = mapPointToNormalized(point)
-        let eraserFlag = (mode == .eraser) ? 1 : 0
-        let csv = String(
-            format: "p,%@,%.4f,%.4f,%.4f,%d,%d,%d,0,%d,%d",
-            locale: Self.posixLocale,
-            state, nx, ny, pressure, tiltX, tiltY, twist, monitorIndex, eraserFlag
-        )
-        sendText(csv, droppable: state == "move" || state == "hover")
     }
 
     private func sendMouse(action: String, button: String, point: CGPoint) {
@@ -1039,6 +1357,11 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
         sendText("k,tap_at,\(joined)", droppable: false)
     }
 
+    func sendTextInput(_ text: String) {
+        guard isConnected, !text.isEmpty else { return }
+        sendJSON(["type": "text-input", "text": text])
+    }
+
     func sendWheel(_ delta: Int) {
         guard isConnected else { return }
         sendText("m,wheel,\(delta)", droppable: false)
@@ -1063,13 +1386,17 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
 
     private func sendText(_ text: String, droppable: Bool) {
         guard isConnected else { return }
-        if droppable && inFlightSendCount >= Self.maxInFlightSends {
+        if droppable && activeTransport == .wifi && inFlightSendCount >= Self.maxInFlightSends {
             return
         }
         sendRawText(text)
     }
 
     private func sendRawText(_ text: String) {
+        if activeTransport == .usb {
+            usbManager?.sendText(text)
+            return
+        }
         guard let task = webSocketTask else { return }
         inFlightSendCount += 1
         task.send(.string(text)) { [weak self] error in

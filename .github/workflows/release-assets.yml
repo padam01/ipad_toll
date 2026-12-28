@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach assets to (e.g. v1.2.0)'
+        description: 'Release tag to attach assets to (e.g. v2.0.0)'
         required: true
 
 permissions:
@@ -120,23 +120,26 @@ jobs:
   build-win:
     needs: [validate]
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
 
-      - name: Compile iPadTollPortable.exe
-        shell: cmd
-        run: |
-          %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /platform:x64 /r:System.Drawing.dll /out:iPadTollPortable.exe host\iPadTollHost.cs
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish iPadTollPortable.exe (.NET 8 Single-File)
+        run: dotnet publish host/iPadTollHost/iPadTollHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
 
       - name: Upload Windows host artifact
         uses: actions/upload-artifact@v4
         with:
           name: win-asset
-          path: iPadTollPortable.exe
+          path: publish/iPadTollPortable.exe
 
   attach-release:
     needs: [validate, build-ipa, build-win]

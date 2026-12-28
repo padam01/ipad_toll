@@ -4,7 +4,7 @@ import CoreMedia
 import SwiftUI
 
 /// Thread-safe one-shot guard used to cancel and invalidate a retiring WebSocket task/session
-/// after flushing `stop-nvenc` without retaining `NativeH264View`.
+/// after flushing `stop-stream` without retaining `NativeH264View`.
 private final class OneShotTeardown {
     private let lock = NSLock()
     private var completed = false
@@ -30,9 +30,9 @@ private final class OneShotTeardown {
     }
 }
 
-/// Hardware H.264 VideoToolbox decoder using AVSampleBufferDisplayLayer.
-/// Receives raw Annex-B NAL units (0x01) or fallback JPEG frames (0x02) over WebSocket binary frames
-/// from iPadTollPortable.exe.
+/// Hardware H.264 / HEVC VideoToolbox decoder using AVSampleBufferDisplayLayer.
+/// Supports v2.0 length-prefixed `0x03` (H.264 AVCC), `0x04` (HEVC HVCC), `0x02` (JPEG),
+/// and legacy `0x01` (single H.264 NAL) over TLS 1.3 `wss://`, plain `ws://`, or USB-C `usbmuxd`.
 final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
 
@@ -40,13 +40,17 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
     var onError: ((String) -> Void)?
     var onVideoAspect: ((CGFloat) -> Void)?
-    var onTelemetry: ((Int, Int, String) -> Void)? // (latencyMs, fps, encoder)
+    var onTelemetry: ((StreamTelemetry) -> Void)?
     var onAuthFailure: ((String) -> Void)?
+    var onTokenReceived: ((String) -> Void)?
+    var onDiagnostic: ((DiagnosticNotice) -> Void)?
+    var onVirtualDisplay: ((Bool, Int, [String], String) -> Void)?
+    weak var usbManager: UsbListenerManager?
 
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let maxWebSocketMessageBytes = 16 * 1024 * 1024
 
-    // Dedicated serial .userInteractive queue for WebSocket, H.264 enqueue, and JPEG decode.
+    // Dedicated serial .userInteractive queue for WebSocket, H.264/HEVC enqueue, and JPEG decode.
     private let decodeQueue = DispatchQueue(label: "com.ipadtoll.video.decode", qos: .userInteractive)
     private lazy var sessionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -64,17 +68,26 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private var reconnectWorkItem: DispatchWorkItem?
 
     private var hasConfigured = false
+    private var activeTransport: ConnectionTransport = .wifi
     private var activeHost: String = ""
     private var activePort: Int = 8080
     private var activePin: String = ""
+    private var activeToken: String = ""
+    private var activeDeviceId: String = ""
+    private var activeFingerprint: String = ""
+    private var activeUseTLS: Bool = true
     private var activeMonitor: Int = 0
     private var activeFps: Int = 60
     private var activeMbps: Int = 30
     private var activeShowCursor: Bool = false
+    private var activeCodec: VideoCodecChoice = .auto
+    private var activePreset: QualityPreset = .balanced
+    private var activeCrop: CropRect = .full
 
     private var shouldReconnect = false
     private var isAuthenticated = false
     private var authFailed = false
+    private var triedTokenAuth = false
     private var reconnectAttempt = 0
 
     private var lastDecodeMs: Double = 0
@@ -84,14 +97,23 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private var lastReportedAspect: CGFloat = 0
     private var isShowingJpeg = false
 
-    private var spsData: Data?
-    private var ppsData: Data?
+    // H.264 / HEVC parameter sets
+    private enum ActiveDecoderCodec {
+        case none, h264, hevc
+    }
+    private var decoderCodec: ActiveDecoderCodec = .none
+    private var h264Sps: Data?
+    private var h264Pps: Data?
+    private var hevcVps: Data?
+    private var hevcSps: Data?
+    private var hevcPps: Data?
     private var formatDescription: CMVideoFormatDescription?
     private var awaitingIdr: Bool = true
 
     private let jpegImageView: UIImageView = {
         let iv = UIImageView()
-        iv.contentMode = .scaleAspectFit
+        iv.contentMode = .scaleAspectFill
+        iv.clipsToBounds = true
         iv.backgroundColor = .clear
         iv.isUserInteractionEnabled = false
         iv.isHidden = true
@@ -111,7 +133,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private func commonInit() {
         cachedDisplayLayer = (layer as! AVSampleBufferDisplayLayer)
         backgroundColor = .black
-        cachedDisplayLayer.videoGravity = .resizeAspect
+        cachedDisplayLayer.videoGravity = .resizeAspectFill
         isUserInteractionEnabled = false
         jpegImageView.frame = bounds
         jpegImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -132,47 +154,91 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     // MARK: - Public Control
 
     func updateConfiguration(
+        transport: ConnectionTransport,
         host: String,
         port: Int,
         pin: String,
+        token: String,
+        deviceId: String,
+        fingerprint: String,
+        useTLS: Bool,
         monitor: Int,
         fps: Int,
         mbps: Int,
-        showCursor: Bool
+        showCursor: Bool,
+        codec: VideoCodecChoice,
+        preset: QualityPreset,
+        crop: CropRect
     ) {
         decodeQueue.async { [weak self] in
             guard let self else { return }
 
             let endpointChanged = !self.hasConfigured
+                || self.activeTransport != transport
                 || self.activeHost != host
                 || self.activePort != port
                 || self.activePin != pin
+                || self.activeFingerprint != fingerprint
+                || self.activeUseTLS != useTLS
 
             let streamParamsChanged = self.activeMonitor != monitor
                 || self.activeFps != fps
                 || self.activeMbps != mbps
                 || self.activeShowCursor != showCursor
+                || self.activeCodec != codec
+                || self.activePreset != preset
 
+            let cropChanged = self.activeCrop != crop
+
+            self.activeTransport = transport
             self.activeHost = host
             self.activePort = port
             self.activePin = pin
+            if !token.isEmpty { self.activeToken = token }
+            self.activeDeviceId = deviceId
+            self.activeFingerprint = fingerprint
+            self.activeUseTLS = useTLS
             self.activeMonitor = monitor
             self.activeFps = fps
             self.activeMbps = mbps
             self.activeShowCursor = showCursor
+            self.activeCodec = codec
+            self.activePreset = preset
+            self.activeCrop = crop
             self.hasConfigured = true
 
             if endpointChanged {
                 self.authFailed = false
                 self.reconnectAttempt = 0
                 self.shouldReconnect = true
-                self.openSocketOnQueue()
+                if transport == .usb {
+                    self.startUsbModeOnQueue()
+                } else {
+                    self.openSocketOnQueue()
+                }
             } else if streamParamsChanged {
                 self.resetDecoderStateOnQueue()
                 if self.isAuthenticated {
                     self.sendStartStreamOnQueue()
                 }
+            } else if cropChanged {
+                self.resetDecoderStateOnQueue()
+                if self.isAuthenticated {
+                    self.sendSetCropOnQueue()
+                }
             }
+        }
+    }
+
+    func requestVirtualDisplay(enable: Bool, width: Int, height: Int) {
+        decodeQueue.async { [weak self] in
+            guard let self, self.isAuthenticated else { return }
+            self.sendJSONOnQueue([
+                "type": "ipad-display",
+                "enable": enable,
+                "width": width,
+                "height": height
+            ])
         }
     }
 
@@ -181,6 +247,10 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             guard let self, self.shouldReconnect, !self.authFailed else { return }
             self.cachedDisplayLayer.flush()
             self.awaitingIdr = true
+            if self.activeTransport == .usb {
+                self.sendStartStreamOnQueue()
+                return
+            }
             if self.isAuthenticated, self.webSocketTask != nil {
                 self.sendStartStreamOnQueue()
             } else if self.webSocketTask == nil {
@@ -198,12 +268,46 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             self.hasConfigured = false
             self.reconnectWorkItem?.cancel()
             self.reconnectWorkItem = nil
-            self.teardownSocketOnQueue(flushStop: flushStop)
+            if self.activeTransport == .usb {
+                self.stopPingTimerOnQueue()
+                if flushStop {
+                    self.usbManager?.sendText("{\"type\":\"stop-stream\"}")
+                }
+                self.isAuthenticated = false
+            } else {
+                self.teardownSocketOnQueue(flushStop: flushStop)
+            }
             self.resetDecoderStateOnQueue()
         }
     }
 
-    // MARK: - Connection & Reconnect (decodeQueue)
+    /// Feeds binary video frames arriving over the USB-C `NWListener` directly into the decoder queue.
+    func ingestExternalBinaryPacket(_ data: Data) {
+        decodeQueue.async { [weak self] in
+            self?.handleVideoPacketOnQueue(data)
+        }
+    }
+
+    /// Feeds JSON control messages arriving over USB-C directly into the control handler.
+    func ingestExternalControlMessage(_ text: String) {
+        decodeQueue.async { [weak self] in
+            self?.handleControlMessageOnQueue(text)
+        }
+    }
+
+    // MARK: - USB-C Mode (decodeQueue)
+
+    private func startUsbModeOnQueue() {
+        teardownSocketOnQueue(flushStop: false)
+        resetDecoderStateOnQueue()
+        isAuthenticated = true
+        authFailed = false
+        sendJSONOnQueue(["type": "register", "role": "ipad-video"])
+        sendStartStreamOnQueue()
+        startPingTimerOnQueue()
+    }
+
+    // MARK: - Wi-Fi WebSocket Connection & Reconnect (decodeQueue)
 
     private func openSocketOnQueue() {
         reconnectWorkItem?.cancel()
@@ -212,11 +316,22 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         resetDecoderStateOnQueue()
 
         let trimmedHost = activeHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scheme = activeUseTLS ? "wss" : "ws"
         guard !trimmedHost.isEmpty,
               (1...65535).contains(activePort),
-              let url = URL(string: "ws://\(trimmedHost):\(activePort)") else {
+              let url = URL(string: "\(scheme)://\(trimmedHost):\(activePort)") else {
             DispatchQueue.main.async { [weak self] in
                 self?.onError?("Érvénytelen PC cím vagy port")
+            }
+            return
+        }
+
+        if activeUseTLS && TLSPinning.normalize(activeFingerprint).isEmpty {
+            authFailed = true
+            shouldReconnect = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onError?("TLS ujjlenyomat hiányzik — olvasd be a QR-kódot!")
+                self?.onAuthFailure?("TLS ujjlenyomat hiányzik")
             }
             return
         }
@@ -230,9 +345,17 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         self.urlSession = session
         self.webSocketTask = task
         self.isAuthenticated = false
+        self.triedTokenAuth = false
 
         task.resume()
         listenOnQueue(task: task)
+
+        decodeQueue.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self, self.webSocketTask === task, !self.isAuthenticated, !self.authFailed else { return }
+            DispatchQueue.main.async {
+                self.onError?("A PC nem válaszol. Ellenőrizd a Windows tűzfalat: a tálcán jobb klikk → „Tűzfal ellenőrzése”, és engedélyezd a TCP \(self.activePort) portot.")
+            }
+        }
     }
 
     private func teardownSocketOnQueue(flushStop: Bool) {
@@ -248,7 +371,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
         if flushStop, wasAuthenticated, let task = oldTask {
             let teardown = OneShotTeardown(task: task, session: oldSession)
-            task.send(.string("{\"type\":\"stop-nvenc\"}")) { _ in
+            task.send(.string("{\"type\":\"stop-stream\"}")) { _ in
                 teardown.execute()
             }
             decodeQueue.asyncAfter(deadline: .now() + 0.15) {
@@ -265,18 +388,23 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         teardownSocketOnQueue(flushStop: false)
         resetDecoderStateOnQueue()
 
-        guard shouldReconnect, !authFailed else { return }
+        guard shouldReconnect, !authFailed, activeTransport == .wifi else { return }
 
         let delay = min(8.0, pow(2.0, Double(reconnectAttempt)))
         reconnectAttempt = min(reconnectAttempt + 1, 10)
 
         DispatchQueue.main.async { [weak self] in
-            self?.onError?("\(reason) · újracsatlakozás \(Int(delay)) mp...")
+            guard let self else { return }
+            var msg = "\(reason) · újracsatlakozás \(Int(delay)) mp..."
+            if self.reconnectAttempt >= 2 {
+                msg += " Ha a PC nem elérhető, ellenőrizd a Windows tűzfal TCP \(self.activePort) szabályát."
+            }
+            self.onError?(msg)
         }
 
         reconnectWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.shouldReconnect, !self.authFailed else { return }
+            guard let self, self.shouldReconnect, !self.authFailed, self.activeTransport == .wifi else { return }
             self.openSocketOnQueue()
         }
         reconnectWorkItem = work
@@ -288,10 +416,10 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         let timer = DispatchSource.makeTimerSource(queue: decodeQueue)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isAuthenticated, let task = self.webSocketTask else { return }
+            guard let self, self.isAuthenticated else { return }
             let nowMs = CACurrentMediaTime() * 1000.0
             let ping = String(format: "{\"type\":\"ping\",\"t\":%.2f}", locale: Self.posixLocale, nowMs)
-            task.send(.string(ping)) { _ in }
+            self.sendRawTextOnQueue(ping)
         }
         pingTimer = timer
         timer.resume()
@@ -302,26 +430,69 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         pingTimer = nil
     }
 
+    private func sendRawTextOnQueue(_ text: String) {
+        if activeTransport == .usb {
+            usbManager?.sendText(text)
+        } else {
+            webSocketTask?.send(.string(text)) { _ in }
+        }
+    }
+
     private func sendJSONOnQueue(_ payload: [String: Any]) {
-        guard let task = webSocketTask,
-              let data = try? JSONSerialization.data(withJSONObject: payload),
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: data, encoding: .utf8) else { return }
-        task.send(.string(text)) { _ in }
+        sendRawTextOnQueue(text)
+    }
+
+    private func sendAuthOnQueue() {
+        if !activeToken.isEmpty && !triedTokenAuth {
+            triedTokenAuth = true
+            sendJSONOnQueue([
+                "type": "auth",
+                "token": activeToken,
+                "deviceId": activeDeviceId
+            ])
+        } else {
+            sendJSONOnQueue([
+                "type": "auth",
+                "pin": activePin,
+                "deviceId": activeDeviceId,
+                "deviceName": "iPad"
+            ])
+        }
     }
 
     private func sendStartStreamOnQueue() {
         sendJSONOnQueue([
-            "type": "start-nvenc",
+            "type": "start-stream",
             "monitor": activeMonitor,
             "fps": activeFps,
             "mbps": activeMbps,
-            "cursor": activeShowCursor ? 1 : 0
+            "cursor": activeShowCursor ? 1 : 0,
+            "codec": activeCodec.rawValue,
+            "preset": activePreset.rawValue,
+            "crop": activeCrop.toDictionary()
+        ])
+    }
+
+    private func sendSetCropOnQueue() {
+        let c = activeCrop.clamped()
+        sendJSONOnQueue([
+            "type": "set-crop",
+            "x": c.x,
+            "y": c.y,
+            "w": c.w,
+            "h": c.h
         ])
     }
 
     private func resetDecoderStateOnQueue() {
-        spsData = nil
-        ppsData = nil
+        decoderCodec = .none
+        h264Sps = nil
+        h264Pps = nil
+        hevcVps = nil
+        hevcSps = nil
+        hevcPps = nil
         formatDescription = nil
         awaitingIdr = true
         lastReportedAspect = 0
@@ -341,7 +512,20 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         }
     }
 
-    // MARK: - URLSessionWebSocketDelegate (runs on decodeQueue via sessionQueue)
+    // MARK: - URLSessionDelegate / URLSessionWebSocketDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        TLSPinning.handleChallenge(
+            challenge,
+            expectedFingerprint: activeFingerprint,
+            useTLS: activeUseTLS,
+            completionHandler: completionHandler
+        )
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -349,10 +533,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         didOpenWithProtocol protocol: String?
     ) {
         guard session === self.urlSession, webSocketTask === self.webSocketTask else { return }
-        sendJSONOnQueue([
-            "type": "auth",
-            "pin": activePin
-        ])
+        sendAuthOnQueue()
     }
 
     func urlSession(
@@ -371,6 +552,19 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         didCompleteWithError error: Error?
     ) {
         guard session === self.urlSession, task === self.webSocketTask else { return }
+        if let err = error as NSError?,
+           err.domain == NSURLErrorDomain,
+           (err.code == NSURLErrorCancelled || err.code == NSURLErrorServerCertificateUntrusted) {
+            if activeUseTLS && !authFailed && shouldReconnect {
+                authFailed = true
+                shouldReconnect = false
+                DispatchQueue.main.async { [weak self] in
+                    self?.onError?("TLS tanúsítvány ujjlenyomat eltérés — olvasd be újra a QR-kódot!")
+                    self?.onAuthFailure?("TLS tanúsítvány eltérés")
+                }
+                return
+            }
+        }
         if error != nil {
             scheduleReconnectOnQueue(reason: "Videó hálózati hiba")
         }
@@ -414,11 +608,23 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             isAuthenticated = true
             authFailed = false
             reconnectAttempt = 0
+            if let token = (json["token"] as? String) ?? (json["deviceToken"] as? String),
+               !token.isEmpty, token != "usb" {
+                activeToken = token
+                DispatchQueue.main.async { [weak self] in
+                    self?.onTokenReceived?(token)
+                }
+            }
             sendJSONOnQueue(["type": "register", "role": "ipad-video"])
             sendStartStreamOnQueue()
             startPingTimerOnQueue()
 
         case "auth-fail":
+            if triedTokenAuth && !activePin.isEmpty {
+                activeToken = ""
+                sendAuthOnQueue()
+                return
+            }
             authFailed = true
             shouldReconnect = false
             isAuthenticated = false
@@ -427,6 +633,31 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             DispatchQueue.main.async { [weak self] in
                 self?.onError?("Hitelesítési hiba: \(msg)")
                 self?.onAuthFailure?(msg)
+            }
+
+        case "monitors":
+            if let mons = json["monitors"] as? [String] {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVirtualDisplay?(true, -1, mons, "")
+                }
+            }
+
+        case "virtual-display":
+            let enabled = (json["enabled"] as? Bool) ?? false
+            let monitor = (json["monitor"] as? Int) ?? 0
+            let mons = (json["monitors"] as? [String]) ?? []
+            let msg = (json["msg"] as? String) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                self?.onVirtualDisplay?(enabled, monitor, mons, msg)
+            }
+
+        case "diagnostic":
+            let code = (json["code"] as? String) ?? "info"
+            let msg = (json["msg"] as? String) ?? ""
+            if !msg.isEmpty {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDiagnostic?(DiagnosticNotice(code: code, message: msg))
+                }
             }
 
         case "stream-error", "nvenc-error":
@@ -446,12 +677,26 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             }
             let rtt = max(0, (CACurrentMediaTime() * 1000.0) - tSent)
             let encMs = (json["encMs"] as? Double) ?? Double(json["encMs"] as? Int ?? 0)
+            let capToSendMs = (json["capToSendMs"] as? Int) ?? Int(encMs.rounded())
             let hostFps = (json["fps"] as? Int) ?? 0
+            let bitrateMbps = (json["bitrateMbps"] as? Double) ?? Double(json["bitrateMbps"] as? Int ?? 0)
             let encoder = (json["encoder"] as? String) ?? ""
-            let totalMs = Int((rtt / 2.0 + encMs + lastDecodeMs).rounded())
+            let codec = (json["codec"] as? String) ?? ""
+            let transport = (json["transport"] as? String) ?? (activeTransport == .usb ? "usb" : "wifi")
+            let totalMs = Int((rtt / 2.0 + Double(capToSendMs) + lastDecodeMs).rounded())
             let fpsOut = hostFps > 0 ? hostFps : localFps
+
+            let telemetry = StreamTelemetry(
+                latencyMs: totalMs,
+                capToSendMs: capToSendMs,
+                fps: fpsOut,
+                bitrateMbps: bitrateMbps,
+                encoder: encoder,
+                codec: codec,
+                transport: transport
+            )
             DispatchQueue.main.async { [weak self] in
-                self?.onTelemetry?(totalMs, fpsOut, encoder)
+                self?.onTelemetry?(telemetry)
             }
 
         default:
@@ -482,20 +727,165 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private func handleVideoPacketOnQueue(_ packet: Data) {
         guard packet.count > 1 else { return }
         let kind = packet[0]
-        let payload = packet.subdata(in: 1..<packet.count)
 
         switch kind {
+        case 0x03:
+            handleLengthPrefixedFrameOnQueue(packet, isHevc: false)
+        case 0x04:
+            handleLengthPrefixedFrameOnQueue(packet, isHevc: true)
         case 0x02:
-            handleJpegFrameOnQueue(payload)
+            handleJpegPacketOnQueue(packet)
         case 0x01:
-            handleH264NalOnQueue(payload)
+            handleLegacyH264NalOnQueue(packet.subdata(in: 1..<packet.count))
         default:
             return
         }
     }
 
-    private func handleJpegFrameOnQueue(_ payload: Data) {
+    // MARK: - v2.0 Length-Prefixed H.264 (0x03) & HEVC (0x04)
+
+    private func handleLengthPrefixedFrameOnQueue(_ packet: Data, isHevc: Bool) {
+        // 12-byte header: [0]=type, [1]=flags, [2..9]=capTimestampMs (LE), [10..11]=encMs (LE)
+        guard packet.count > 16 else { return }
         let t0 = CACurrentMediaTime()
+        let flags = packet[1]
+        var isKeyframe = (flags & 0x01) != 0
+
+        let targetCodec: ActiveDecoderCodec = isHevc ? .hevc : .h264
+        if decoderCodec != targetCodec {
+            decoderCodec = targetCodec
+            h264Sps = nil
+            h264Pps = nil
+            hevcVps = nil
+            hevcSps = nil
+            hevcPps = nil
+            formatDescription = nil
+            awaitingIdr = true
+            cachedDisplayLayer.flush()
+        }
+
+        var vclBuffer = Data()
+        vclBuffer.reserveCapacity(packet.count - 12)
+        var paramSetsUpdated = false
+
+        var offset = 12
+        let total = packet.count
+        while offset + 4 <= total {
+            let nalLen = Int(
+                (UInt32(packet[offset]) << 24)
+                | (UInt32(packet[offset + 1]) << 16)
+                | (UInt32(packet[offset + 2]) << 8)
+                | UInt32(packet[offset + 3])
+            )
+            offset += 4
+            guard nalLen > 0, offset + nalLen <= total else { break }
+
+            let nalStart = offset
+            let nalEnd = offset + nalLen
+            offset = nalEnd
+
+            let firstByte = packet[nalStart]
+            if isHevc {
+                let nalType = (firstByte >> 1) & 0x3F
+                switch nalType {
+                case 32: // VPS
+                    let vps = packet.subdata(in: nalStart..<nalEnd)
+                    if hevcVps != vps { hevcVps = vps; paramSetsUpdated = true }
+                case 33: // SPS
+                    let sps = packet.subdata(in: nalStart..<nalEnd)
+                    if hevcSps != sps { hevcSps = sps; paramSetsUpdated = true }
+                case 34: // PPS
+                    let pps = packet.subdata(in: nalStart..<nalEnd)
+                    if hevcPps != pps { hevcPps = pps; paramSetsUpdated = true }
+                case 35, 39, 40: // AUD / SEI
+                    break
+                default:
+                    if nalType == 19 || nalType == 20 || nalType == 21 {
+                        isKeyframe = true
+                    }
+                    vclBuffer.append(packet.subdata(in: (nalStart - 4)..<nalEnd))
+                }
+            } else {
+                let nalType = firstByte & 0x1F
+                switch nalType {
+                case 7: // SPS
+                    let sps = packet.subdata(in: nalStart..<nalEnd)
+                    if h264Sps != sps {
+                        h264Sps = sps
+                        h264Pps = nil
+                        formatDescription = nil
+                        awaitingIdr = true
+                        paramSetsUpdated = true
+                    }
+                case 8: // PPS
+                    let pps = packet.subdata(in: nalStart..<nalEnd)
+                    if h264Pps != pps {
+                        h264Pps = pps
+                        paramSetsUpdated = true
+                    }
+                case 6, 9: // SEI / AUD
+                    break
+                default:
+                    if nalType == 5 {
+                        isKeyframe = true
+                    }
+                    vclBuffer.append(packet.subdata(in: (nalStart - 4)..<nalEnd))
+                }
+            }
+        }
+
+        if paramSetsUpdated || formatDescription == nil {
+            if isHevc {
+                rebuildHevcFormatDescriptionOnQueue()
+            } else {
+                rebuildH264FormatDescriptionOnQueue()
+            }
+        }
+
+        guard !vclBuffer.isEmpty, let fmt = formatDescription else { return }
+
+        if cachedDisplayLayer.status == .failed {
+            cachedDisplayLayer.flush()
+            awaitingIdr = true
+        }
+        if awaitingIdr && !isKeyframe {
+            return
+        }
+
+        if !cachedDisplayLayer.isReadyForMoreMediaData {
+            if isKeyframe {
+                cachedDisplayLayer.flush()
+                guard cachedDisplayLayer.isReadyForMoreMediaData else {
+                    awaitingIdr = true
+                    return
+                }
+            } else {
+                awaitingIdr = true
+                return
+            }
+        }
+
+        hideJpegIfVisibleOnQueue()
+
+        if enqueueLengthPrefixedBufferOnQueue(avccOrHvcc: vclBuffer, formatDescription: fmt, isKeyframe: isKeyframe) {
+            if isKeyframe {
+                awaitingIdr = false
+            }
+            recordLocalFrameOnQueue(decodeMs: (CACurrentMediaTime() - t0) * 1000.0)
+        }
+    }
+
+    // MARK: - JPEG Fallback (0x02)
+
+    private func handleJpegPacketOnQueue(_ packet: Data) {
+        let t0 = CACurrentMediaTime()
+        let payload: Data
+        if packet.count > 13 && packet[11] == 0xFF && packet[12] == 0xD8 {
+            payload = packet.subdata(in: 11..<packet.count)
+        } else {
+            payload = packet.subdata(in: 1..<packet.count)
+        }
+
         guard let rawImage = UIImage(data: payload) else { return }
         let decoded = rawImage.preparingForDisplay() ?? rawImage
         recordLocalFrameOnQueue(decodeMs: (CACurrentMediaTime() - t0) * 1000.0)
@@ -519,31 +909,32 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         }
     }
 
-    private func handleH264NalOnQueue(_ nal: Data) {
+    // MARK: - Legacy Single H.264 NAL (0x01)
+
+    private func handleLegacyH264NalOnQueue(_ nal: Data) {
         guard !nal.isEmpty else { return }
+        let t0 = CACurrentMediaTime()
+        decoderCodec = .h264
         let nalType = nal[0] & 0x1F
 
-        if nalType == 7 { // SPS
-            if spsData != nal {
-                spsData = nal
-                ppsData = nil
+        if nalType == 7 {
+            if h264Sps != nal {
+                h264Sps = nal
+                h264Pps = nil
                 formatDescription = nil
                 awaitingIdr = true
             }
-            rebuildFormatDescriptionOnQueue()
+            rebuildH264FormatDescriptionOnQueue()
             return
         }
-        if nalType == 8 { // PPS
-            if ppsData != nal {
-                ppsData = nal
-                rebuildFormatDescriptionOnQueue()
+        if nalType == 8 {
+            if h264Pps != nal {
+                h264Pps = nal
+                rebuildH264FormatDescriptionOnQueue()
             }
             return
         }
-        if nalType == 6 || nalType == 9 { // SEI / AUD
-            return
-        }
-
+        if nalType == 6 || nalType == 9 { return }
         guard nalType == 1 || nalType == 5 else { return }
         let isIdr = (nalType == 5)
 
@@ -551,42 +942,45 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
             cachedDisplayLayer.flush()
             awaitingIdr = true
         }
-
-        if awaitingIdr {
-            guard isIdr else { return }
-        }
-
+        if awaitingIdr && !isIdr { return }
         guard let fmt = formatDescription else { return }
-
         if !cachedDisplayLayer.isReadyForMoreMediaData {
             if isIdr {
                 cachedDisplayLayer.flush()
-                guard cachedDisplayLayer.isReadyForMoreMediaData else {
-                    awaitingIdr = true
-                    return
-                }
+                guard cachedDisplayLayer.isReadyForMoreMediaData else { awaitingIdr = true; return }
             } else {
                 awaitingIdr = true
                 return
             }
         }
 
-        if isShowingJpeg {
-            isShowingJpeg = false
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.jpegImageView.isHidden = true
-                self.jpegImageView.image = nil
-            }
-        }
+        hideJpegIfVisibleOnQueue()
 
-        if enqueueAvccFrameOnQueue(nal: nal, formatDescription: fmt, isIdr: isIdr), isIdr {
-            awaitingIdr = false
+        var framed = Data(capacity: 4 + nal.count)
+        var lenBE = UInt32(nal.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { framed.append(contentsOf: $0) }
+        framed.append(nal)
+
+        if enqueueLengthPrefixedBufferOnQueue(avccOrHvcc: framed, formatDescription: fmt, isKeyframe: isIdr) {
+            if isIdr { awaitingIdr = false }
+            recordLocalFrameOnQueue(decodeMs: (CACurrentMediaTime() - t0) * 1000.0)
         }
     }
 
-    private func rebuildFormatDescriptionOnQueue() {
-        guard let sps = spsData, let pps = ppsData else { return }
+    private func hideJpegIfVisibleOnQueue() {
+        guard isShowingJpeg else { return }
+        isShowingJpeg = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.jpegImageView.isHidden = true
+            self.jpegImageView.image = nil
+        }
+    }
+
+    // MARK: - Format Descriptions & Sample Enqueue
+
+    private func rebuildH264FormatDescriptionOnQueue() {
+        guard let sps = h264Sps, let pps = h264Pps else { return }
         var desc: CMVideoFormatDescription?
         let status: OSStatus = sps.withUnsafeBytes { spsBuf in
             pps.withUnsafeBytes { ppsBuf in
@@ -606,26 +1000,57 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 )
             }
         }
-        if status == noErr, let desc {
-            formatDescription = desc
-            let dims = CMVideoFormatDescriptionGetPresentationDimensions(
-                desc,
-                usePixelAspectRatio: true,
-                useCleanAperture: true
-            )
-            if dims.width > 0 && dims.height > 0 {
-                reportAspectIfNeededOnQueue(CGFloat(dims.width / dims.height))
+        applyNewFormatDescription(status: status, desc: desc)
+    }
+
+    private func rebuildHevcFormatDescriptionOnQueue() {
+        guard let vps = hevcVps, let sps = hevcSps, let pps = hevcPps else { return }
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus = vps.withUnsafeBytes { vpsBuf in
+            sps.withUnsafeBytes { spsBuf in
+                pps.withUnsafeBytes { ppsBuf in
+                    guard let vpsPtr = vpsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let spsPtr = spsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let ppsPtr = ppsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                        return -1
+                    }
+                    let pointers = [vpsPtr, spsPtr, ppsPtr]
+                    let sizes = [vps.count, sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &desc
+                    )
+                }
             }
+        }
+        applyNewFormatDescription(status: status, desc: desc)
+    }
+
+    private func applyNewFormatDescription(status: OSStatus, desc: CMVideoFormatDescription?) {
+        guard status == noErr, let desc else { return }
+        formatDescription = desc
+        let dims = CMVideoFormatDescriptionGetPresentationDimensions(
+            desc,
+            usePixelAspectRatio: true,
+            useCleanAperture: true
+        )
+        if dims.width > 0 && dims.height > 0 {
+            reportAspectIfNeededOnQueue(CGFloat(dims.width / dims.height))
         }
     }
 
-    private func enqueueAvccFrameOnQueue(
-        nal: Data,
+    private func enqueueLengthPrefixedBufferOnQueue(
+        avccOrHvcc: Data,
         formatDescription: CMVideoFormatDescription,
-        isIdr: Bool
+        isKeyframe: Bool
     ) -> Bool {
-        let t0 = CACurrentMediaTime()
-        let totalLen = 4 + nal.count
+        let totalLen = avccOrHvcc.count
+        guard totalLen > 4 else { return false }
 
         var blockBuffer: CMBlockBuffer?
         let createStatus = CMBlockBufferCreateWithMemoryBlock(
@@ -641,28 +1066,16 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         )
         guard createStatus == kCMBlockBufferNoErr, let block = blockBuffer else { return false }
 
-        var lenBE = UInt32(nal.count).bigEndian
-        let lenStatus: OSStatus = withUnsafeBytes(of: &lenBE) { raw in
+        let copyStatus: OSStatus = avccOrHvcc.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return -1 }
             return CMBlockBufferReplaceDataBytes(
                 with: base,
                 blockBuffer: block,
                 offsetIntoDestination: 0,
-                dataLength: 4
+                dataLength: totalLen
             )
         }
-        guard lenStatus == kCMBlockBufferNoErr else { return false }
-
-        let nalStatus: OSStatus = nal.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: block,
-                offsetIntoDestination: 4,
-                dataLength: nal.count
-            )
-        }
-        guard nalStatus == kCMBlockBufferNoErr else { return false }
+        guard copyStatus == kCMBlockBufferNoErr else { return false }
 
         var sampleBuffer: CMSampleBuffer?
         var sampleSize = totalLen
@@ -687,7 +1100,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
-            if !isIdr {
+            if !isKeyframe {
                 CFDictionarySetValue(
                     dict,
                     Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
@@ -697,40 +1110,39 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         }
 
         cachedDisplayLayer.enqueue(sb)
-        recordLocalFrameOnQueue(decodeMs: (CACurrentMediaTime() - t0) * 1000.0)
         return true
     }
 }
 
 struct NativeVideoRepresentable: UIViewRepresentable {
+    let transport: ConnectionTransport
     let host: String
     let port: Int
     let pin: String
+    let token: String
+    let deviceId: String
+    let fingerprint: String
+    let useTLS: Bool
     let monitor: Int
     let fps: Int
     let mbps: Int
     let showCursor: Bool
+    let codec: VideoCodecChoice
+    let preset: QualityPreset
+    let crop: CropRect
+    let usbManager: UsbListenerManager
     let onViewReady: (NativeH264View) -> Void
     let onError: (String) -> Void
     let onAspect: (CGFloat) -> Void
-    let onTelemetry: (Int, Int, String) -> Void
+    let onTelemetry: (StreamTelemetry) -> Void
     let onAuthFailure: (String) -> Void
+    let onTokenReceived: (String) -> Void
+    let onDiagnostic: (DiagnosticNotice) -> Void
+    let onVirtualDisplay: (Bool, Int, [String], String) -> Void
 
     func makeUIView(context: Context) -> NativeH264View {
         let v = NativeH264View()
-        v.onError = onError
-        v.onVideoAspect = onAspect
-        v.onTelemetry = onTelemetry
-        v.onAuthFailure = onAuthFailure
-        v.updateConfiguration(
-            host: host,
-            port: port,
-            pin: pin,
-            monitor: monitor,
-            fps: fps,
-            mbps: mbps,
-            showCursor: showCursor
-        )
+        applyProperties(to: v)
         DispatchQueue.main.async {
             onViewReady(v)
         }
@@ -738,18 +1150,34 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NativeH264View, context: Context) {
-        uiView.onError = onError
-        uiView.onVideoAspect = onAspect
-        uiView.onTelemetry = onTelemetry
-        uiView.onAuthFailure = onAuthFailure
-        uiView.updateConfiguration(
+        applyProperties(to: uiView)
+    }
+
+    private func applyProperties(to v: NativeH264View) {
+        v.usbManager = usbManager
+        v.onError = onError
+        v.onVideoAspect = onAspect
+        v.onTelemetry = onTelemetry
+        v.onAuthFailure = onAuthFailure
+        v.onTokenReceived = onTokenReceived
+        v.onDiagnostic = onDiagnostic
+        v.onVirtualDisplay = onVirtualDisplay
+        v.updateConfiguration(
+            transport: transport,
             host: host,
             port: port,
             pin: pin,
+            token: token,
+            deviceId: deviceId,
+            fingerprint: fingerprint,
+            useTLS: useTLS,
             monitor: monitor,
             fps: fps,
             mbps: mbps,
-            showCursor: showCursor
+            showCursor: showCursor,
+            codec: codec,
+            preset: preset,
+            crop: crop
         )
     }
 
