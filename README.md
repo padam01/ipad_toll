@@ -15,9 +15,9 @@ Vezeték nélküli (**TLS 1.3 Wi-Fi**) és vezetékes (**USB-C `<1 ms`**) képer
 - **Blender & Kreatív munkafolyamat:**
   - **Radiális (Pie) gyorsmenü:** 8 szeletes kör alakú gyorsmenü Apple Pencil Pro Szorításra (Squeeze), dupla koppintásra vagy HUD gombra (`Undo`, `Redo`, `Méret`, `Erő`, `Grab`, `Smooth`, `Numpad`, `Zen`).
   - **Felugró Numpad + QWERTY:** Lebegő Blender Numpad (`0-9`, `X/Y/Z`, `G/R/S`, `Tab`, `Esc`, `Num 1/3/7/5/0`) és beépített QWERTY billentyűzet Shift/Ctrl/Alt módosítókkal + Unicode szövegbevitel (`text-input`).
-  - **Testreszabható ExpressKeys + több app-profil:** Beépített **Blender** (Sculpt/Object/Edit/Grease), **Krita**, **Photoshop**, **ZBrush** és **CAD** profilok, plusz szabad makrószerkesztő tetszőleges kombinációkhoz (pl. `Alt+Q`, `Ctrl+B`), `Tap`/`Hold` mód, 4 oldalra dokkolható, 75%–160% méretezés.
+  - **Testreszabható ExpressKeys + több app-profil:** Beépített **Blender** (Sculpt/Object/Edit/Grease), **Krita**, **Photoshop**, **ZBrush** és **CAD** profilok, plusz saját nevű egyedi profilok. Szabad makrószerkesztő tetszőleges kombinációkhoz (pl. `Alt+Q`, `Ctrl+B`), `Tap`/`Hold` mód, 4 oldalra dokkolható, 75%–160% méretezés.
   - **Region Crop („Csak vászon”) mód:** Interaktív kijelölés a monitor egy részére (pl. csak a Blender 3D nézet), szinkronizált videó-kivágással és toll-koordináta leképezéssel + 1-koppintásos teljes képernyő visszaállítással.
-  - **Automatikus iPad képarány:** A stream az iPad képarányára vágódik és kitölti a kijelzőt, fekete csík nélkül.
+  - **Teljes PC kijelző:** Alapból a teljes Windows képernyő látszik, a szélek levágása nélkül. A Beállításokban bekapcsolható a kitöltés, ami az iPad képarányára vág.
 
 ## Rendszerkövetelmények
 - **Windows PC:** Windows 10 (**1809+**) vagy Windows 11 (64-bit). Az `iPadTollPortable.exe` önálló (self-contained .NET 8), nem igényel külön .NET runtime-ot vagy FFmpeg-et.

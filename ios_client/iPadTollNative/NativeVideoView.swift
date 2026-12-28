@@ -112,7 +112,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
     private let jpegImageView: UIImageView = {
         let iv = UIImageView()
-        iv.contentMode = .scaleAspectFill
+        iv.contentMode = .scaleAspectFit
         iv.clipsToBounds = true
         iv.backgroundColor = .clear
         iv.isUserInteractionEnabled = false
@@ -133,7 +133,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private func commonInit() {
         cachedDisplayLayer = (layer as! AVSampleBufferDisplayLayer)
         backgroundColor = .black
-        cachedDisplayLayer.videoGravity = .resizeAspectFill
+        cachedDisplayLayer.videoGravity = .resizeAspect
         isUserInteractionEnabled = false
         jpegImageView.frame = bounds
         jpegImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -239,6 +239,20 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 "width": width,
                 "height": height
             ])
+        }
+    }
+
+    func setFillsScreen(_ fill: Bool) {
+        let gravity: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
+        let jpegMode: UIView.ContentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        let apply = {
+            self.cachedDisplayLayer.videoGravity = gravity
+            self.jpegImageView.contentMode = jpegMode
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
@@ -1130,6 +1144,7 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     let codec: VideoCodecChoice
     let preset: QualityPreset
     let crop: CropRect
+    let fillsScreen: Bool
     let usbManager: UsbListenerManager
     let onViewReady: (NativeH264View) -> Void
     let onError: (String) -> Void
@@ -1142,6 +1157,7 @@ struct NativeVideoRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> NativeH264View {
         let v = NativeH264View()
+        v.setFillsScreen(fillsScreen)
         applyProperties(to: v)
         DispatchQueue.main.async {
             onViewReady(v)
@@ -1150,6 +1166,7 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NativeH264View, context: Context) {
+        uiView.setFillsScreen(fillsScreen)
         applyProperties(to: uiView)
     }
 

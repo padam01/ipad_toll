@@ -18,7 +18,7 @@ struct ContentView: View {
     @AppStorage("showPcCursor") private var showPcCursor: Bool = false
     @AppStorage("videoCodecRaw") private var videoCodecRaw: String = VideoCodecChoice.auto.rawValue
     @AppStorage("qualityPresetRaw") private var qualityPresetRaw: String = QualityPreset.balanced.rawValue
-    @AppStorage("autoIpadFill") private var autoIpadFill: Bool = true
+    @AppStorage("pcDisplayFill") private var autoIpadFill: Bool = false
 
     // App Profile & Input Preferences
     @AppStorage("appProfileRaw") private var appProfileRaw: String = AppProfile.blender.rawValue
@@ -33,6 +33,7 @@ struct ContentView: View {
     @StateObject private var usbManager = UsbListenerManager()
     @StateObject private var savedPCStore = SavedPCStore()
     @StateObject private var expressKeyStore = ExpressKeyStore()
+    @StateObject private var profileStore = ProfileStore()
 
     @State private var connected = false
     @State private var activeTransport: ConnectionTransport = .wifi
@@ -51,7 +52,7 @@ struct ContentView: View {
     @State private var virtualDisplayActive = false
     @State private var userLockedCrop = false
 
-    @State private var showHud = true
+    @State private var showHud = false
     @State private var showQuickKeys = true
     @State private var zenMode = false
     @State private var fingerLocked = false
@@ -61,6 +62,11 @@ struct ContentView: View {
     @State private var pieMenuOrigin: CGPoint = .zero
     @State private var showCropOverlay = false
     @State private var showKeyEditor = false
+    @State private var newProfileName = ""
+    @State private var copyKeysOnCreate = true
+    @State private var profileNotice: String? = nil
+    @State private var renameProfileText = ""
+    @State private var profilePendingDelete: CustomAppProfile? = nil
     @State private var hardwarePressureSupported = true
     @State private var pressureCurve: PressureCurveConfig = PressureCurveConfig.load()
 
@@ -77,10 +83,26 @@ struct ContentView: View {
 
     private var videoCodec: VideoCodecChoice { VideoCodecChoice(rawValue: videoCodecRaw) ?? .auto }
     private var qualityPreset: QualityPreset { QualityPreset(rawValue: qualityPresetRaw) ?? .balanced }
-    private var appProfile: AppProfile { AppProfile(rawValue: appProfileRaw) ?? .blender }
+    private var resolvedProfileId: String {
+        profileStore.isKnown(appProfileRaw) ? appProfileRaw : AppProfile.blender.rawValue
+    }
+    private var activeProfileTitle: String {
+        if resolvedProfileId == AppProfile.blender.rawValue {
+            return "Blender · \(blenderMode.rawValue)"
+        }
+        return profileStore.displayName(for: resolvedProfileId)
+    }
+    private var isCustomProfileSelected: Bool {
+        profileStore.contains(resolvedProfileId)
+    }
     private var blenderMode: BlenderWorkspaceMode { BlenderWorkspaceMode(rawValue: blenderModeRaw) ?? .sculpt }
     private var pressureMode: PressureMode { PressureMode(rawValue: pressureModeRaw) ?? .auto }
-    private var fingerGestureMode: FingerGestureMode { FingerGestureMode(rawValue: fingerGestureRaw) ?? .blenderViewport }
+    private var fingerGestureMode: FingerGestureMode {
+        if fingerGestureRaw == "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)" {
+            return .blenderViewport
+        }
+        return FingerGestureMode(rawValue: fingerGestureRaw) ?? .blenderViewport
+    }
     private var doubleTapAction: PencilDoubleTapAction { PencilDoubleTapAction(rawValue: doubleTapRaw) ?? .toggleEraser }
     private var squeezeAction: PencilSqueezeAction { PencilSqueezeAction(rawValue: squeezeRaw) ?? .pieMenu }
     private var menuDock: MenuDockPosition { MenuDockPosition(rawValue: menuDockRaw) ?? .left }
@@ -98,6 +120,12 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            if !profileStore.isKnown(appProfileRaw) {
+                appProfileRaw = AppProfile.blender.rawValue
+            }
+            if fingerGestureRaw == "Blender (1 ujj Orbit, 2 ujj Zoom, 3 ujj Pan)" {
+                fingerGestureRaw = FingerGestureMode.blenderViewport.rawValue
+            }
             configureUsbCallbacks()
             usbManager.startListening()
             if !connected {
@@ -173,7 +201,7 @@ struct ContentView: View {
                     .font(.system(size: 44))
                     .foregroundColor(.cyan)
 
-                Text("iPad Toll v2.0 — Wacom / Astropad Mód")
+                Text("iPad Toll v2.1 — Wacom / Astropad Mód")
                     .font(.title.bold())
 
                 Text("TLS 1.3 QR Párosítás · USB-C (<1 ms) · HEVC/H.264 · 240Hz Bináris Toll · Pie Menü · Numpad")
@@ -181,6 +209,8 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
+
+                usbConnectCard
 
                 // USB-C live banner
                 if usbManager.isUsbConnected {
@@ -424,6 +454,38 @@ struct ContentView: View {
         }
     }
 
+    private var usbConnectCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "cable.connector.horizontal")
+                    .foregroundColor(usbManager.isUsbConnected ? .green : .cyan)
+                Text("USB-C csatlakozás")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(usbStatusLabel)
+                    .font(.caption.monospaced())
+                    .foregroundColor(usbManager.isUsbConnected ? .green : .secondary)
+            }
+
+            Text("1. A PC-n fusson az iPadTollPortable.exe, és legyen telepítve az Apple Devices vagy az iTunes.")
+            Text("2. Dugd össze az iPadet és a PC-t USB-C kábellel.")
+            Text("3. Az iPaden fogadd el: „Megbízol ebben a számítógépben?”")
+            Text("4. Hagyd nyitva ezt az appot. A kapcsolat PIN és Wi-Fi nélkül magától létrejön, a HUD-on zöld USB-C jelvény látszik.")
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .padding(12)
+        .frame(maxWidth: 484, alignment: .leading)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var usbStatusLabel: String {
+        if usbManager.isUsbConnected { return "Csatlakozva" }
+        if let err = usbManager.listenError { return err }
+        if usbManager.isListening { return "Kábelre vár" }
+        return "Indítás..."
+    }
+
     // MARK: - Connected Workspace Screen
 
     private var connectedScreen: some View {
@@ -445,13 +507,14 @@ struct ContentView: View {
                     codec: videoCodec,
                     preset: qualityPreset,
                     crop: cropRect,
+                    fillsScreen: autoIpadFill,
                     usbManager: usbManager,
                     onViewReady: { videoRef = $0 },
                     onError: { err in statusText = err },
                     onAspect: { asp in
                         videoAspect = asp
                         overlayRef?.videoAspectRatio = asp
-                        overlayRef?.videoFillsScreen = true
+                        overlayRef?.videoFillsScreen = autoIpadFill
                     },
                     onTelemetry: { t in
                         telemetry = t
@@ -502,6 +565,7 @@ struct ContentView: View {
                     useTLS: pcUseTLS,
                     monitorIndex: selectedMonitor,
                     videoAspect: videoAspect,
+                    videoFillsScreen: autoIpadFill,
                     toolMode: toolMode,
                     pressureMode: pressureMode,
                     pressureCurve: pressureCurve,
@@ -583,7 +647,24 @@ struct ContentView: View {
                     }
                 } else {
                     VStack(spacing: 6) {
-                        topHudBar
+                        if showHud {
+                            topHudBar
+                        } else {
+                            HStack {
+                                Button {
+                                    showHud = true
+                                } label: {
+                                    Label("HUD", systemImage: "menubar.rectangle")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(.ultraThinMaterial, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .opacity(0.72)
+                                Spacer()
+                            }
+                        }
 
                         if let diag = diagnosticNotice {
                             diagnosticBanner(diag)
@@ -648,9 +729,7 @@ struct ContentView: View {
                             showCropOverlay = false
                         },
                         onResetFull: {
-                            userLockedCrop = false
-                            cropRect = .full
-                            applyIpadFillIfNeeded()
+                            showFullComputerDisplay()
                             showCropOverlay = false
                         },
                         onCancel: {
@@ -660,6 +739,7 @@ struct ContentView: View {
                 }
             }
         }
+        .ignoresSafeArea()
         .statusBarHidden(true)
         .defersSystemGestures(on: .all)
         .persistentSystemOverlays(.hidden)
@@ -668,7 +748,8 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showKeyEditor) {
             ExpressKeyEditorSheet(
-                profile: appProfile,
+                profileId: resolvedProfileId,
+                profileTitle: activeProfileTitle,
                 blenderMode: blenderMode,
                 store: expressKeyStore,
                 onClose: { showKeyEditor = false }
@@ -677,9 +758,10 @@ struct ContentView: View {
     }
 
     private var topHudBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
-            Button(showHud ? "HUD" : "HUD +") {
-                showHud.toggle()
+            Button("HUD") {
+                showHud = false
             }
             .buttonStyle(.bordered)
             .fixedSize()
@@ -732,9 +814,7 @@ struct ContentView: View {
 
                 if !cropRect.isFull {
                     Button("Teljes ↺") {
-                        userLockedCrop = false
-                        cropRect = .full
-                        applyIpadFillIfNeeded()
+                        showFullComputerDisplay()
                     }
                     .buttonStyle(.bordered)
                     .tint(.cyan)
@@ -830,8 +910,9 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .fixedSize()
             }
-            Spacer(minLength: 0)
         }
+        }
+        .background(Color.clear)
     }
 
     private func diagnosticBanner(_ notice: DiagnosticNotice) -> some View {
@@ -870,10 +951,11 @@ struct ContentView: View {
 
         return ExpressKeysBar(
             toolMode: $toolMode,
-            appProfile: Binding(
-                get: { appProfile },
-                set: { appProfileRaw = $0.rawValue }
+            profileId: Binding(
+                get: { resolvedProfileId },
+                set: { appProfileRaw = $0 }
             ),
+            customProfiles: profileStore.profiles,
             blenderMode: Binding(
                 get: { blenderMode },
                 set: { blenderModeRaw = $0.rawValue }
@@ -882,7 +964,7 @@ struct ContentView: View {
                 get: { menuDock },
                 set: { menuDockRaw = $0.rawValue }
             ),
-            customKeys: expressKeyStore.keys(for: appProfile, blenderMode: blenderMode),
+            customKeys: expressKeyStore.keys(forProfileId: resolvedProfileId, blenderMode: blenderMode),
             menuScale: Double(effectiveScale),
             shiftHeld: $shiftHeld,
             ctrlHeld: $ctrlHeld,
@@ -954,11 +1036,13 @@ struct ContentView: View {
                 }
 
                 Section("Vászon kivágás & Virtuális 2. kijelző") {
-                    Toggle("Automatikus iPad képarány (kitöltés, fekete csík nélkül)", isOn: $autoIpadFill)
+                    Toggle("Kitöltés, fekete csík nélkül (a szélek levágódnak)", isOn: $autoIpadFill)
                         .onChange(of: autoIpadFill) { enabled in
+                            userLockedCrop = false
                             if enabled {
-                                userLockedCrop = false
                                 applyIpadFillIfNeeded()
+                            } else {
+                                cropRect = .full
                             }
                         }
 
@@ -970,11 +1054,9 @@ struct ContentView: View {
                             }
                         }
                         Spacer()
-                        if !cropRect.isFull {
+                        if !cropRect.isFull || autoIpadFill {
                             Button("Teljes képernyő") {
-                                userLockedCrop = false
-                                cropRect = .full
-                                applyIpadFillIfNeeded()
+                                showFullComputerDisplay()
                             }
                             .foregroundColor(.orange)
                         }
@@ -1043,6 +1125,30 @@ struct ContentView: View {
                         ForEach(AppProfile.allCases) { p in
                             Text(p.rawValue).tag(p.rawValue)
                         }
+                        ForEach(profileStore.profiles) { profile in
+                            Text(profile.name).tag(profile.id)
+                        }
+                    }
+
+                    TextField("Új egyedi profil neve", text: $newProfileName)
+                    Toggle("Aktuális gombok másolása", isOn: $copyKeysOnCreate)
+                    Button("Egyedi profil készítése") {
+                        createCustomProfile()
+                    }
+                    if let profileNotice {
+                        Text(profileNotice)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+
+                    if isCustomProfileSelected {
+                        TextField("Profil átnevezése", text: $renameProfileText)
+                        Button("Név mentése") {
+                            renameSelectedCustomProfile()
+                        }
+                        Button("Egyedi profil törlése", role: .destructive) {
+                            profilePendingDelete = profileStore.profiles.first { $0.id == resolvedProfileId }
+                        }
                     }
 
                     Button {
@@ -1081,10 +1187,10 @@ struct ContentView: View {
                             Text("1 ujj húzás: Blender Orbit (MMB)")
                         }
                         Text("2 ujj csípés: Blender Zoom (egérgörgő a csípés helyén)")
-                        Text("3 ujj húzás: Blender Pan (Shift + MMB)")
+                        Text("2 ujj húzás: Blender Pan (Shift + MMB)")
                     } else {
                         Text("2 ujj csípés: Helyi képernyő nagyítás (1x–5x)")
-                        Text("3 ujj húzás: Nagyított nézet mozgatása")
+                        Text("2 ujj húzás: Nagyított nézet mozgatása")
                     }
                     Text("2 ujj koppintás: Visszavonás (Ctrl+Z)")
                     Text("3 ujj koppintás: Újra (Ctrl+Shift+Z)")
@@ -1096,7 +1202,65 @@ struct ContentView: View {
                     Button("Kész") { showSettings = false }
                 }
             }
+            .onAppear {
+                renameProfileText = profileStore.displayName(for: resolvedProfileId)
+            }
+            .onChange(of: appProfileRaw) { _ in
+                renameProfileText = profileStore.displayName(for: resolvedProfileId)
+            }
+            .alert("Egyedi profil törlése", isPresented: Binding(
+                get: { profilePendingDelete != nil },
+                set: { if !$0 { profilePendingDelete = nil } }
+            )) {
+                Button("Törlés", role: .destructive) {
+                    if let profile = profilePendingDelete {
+                        deleteCustomProfile(profile)
+                    }
+                    profilePendingDelete = nil
+                }
+                Button("Mégse", role: .cancel) {
+                    profilePendingDelete = nil
+                }
+            } message: {
+                Text(profilePendingDelete.map { "A(z) \($0.name) profil és a hozzá tartozó gombok törlődnek." } ?? "")
+            }
         }
+    }
+
+    private func createCustomProfile() {
+        switch profileStore.create(name: newProfileName) {
+        case .failure(let error):
+            profileNotice = error.message
+        case .success(let profile):
+            if copyKeysOnCreate {
+                let sourceId = resolvedProfileId
+                let keys = expressKeyStore.keys(forProfileId: sourceId, blenderMode: blenderMode)
+                expressKeyStore.setKeys(keys, forProfileId: profile.id, blenderMode: blenderMode)
+            }
+            appProfileRaw = profile.id
+            newProfileName = ""
+            renameProfileText = profile.name
+            profileNotice = "Létrejött: \(profile.name)"
+        }
+    }
+
+    private func renameSelectedCustomProfile() {
+        switch profileStore.rename(id: resolvedProfileId, name: renameProfileText) {
+        case .failure(let error):
+            profileNotice = error.message
+        case .success:
+            profileNotice = "A profil neve mentve."
+            renameProfileText = profileStore.displayName(for: resolvedProfileId)
+        }
+    }
+
+    private func deleteCustomProfile(_ profile: CustomAppProfile) {
+        expressKeyStore.removeKeys(forProfileId: profile.id)
+        profileStore.delete(id: profile.id)
+        if appProfileRaw == profile.id {
+            appProfileRaw = AppProfile.blender.rawValue
+        }
+        profileNotice = "Törölve: \(profile.name)"
     }
 
     // MARK: - Actions & Session Lifecycle
@@ -1206,8 +1370,20 @@ struct ContentView: View {
         statusText = "Csatlakozás..."
     }
 
+    private func showFullComputerDisplay() {
+        autoIpadFill = false
+        userLockedCrop = false
+        cropRect = .full
+    }
+
     private func applyIpadFillIfNeeded() {
-        guard autoIpadFill, !userLockedCrop, connected else { return }
+        guard !userLockedCrop, connected else { return }
+        guard autoIpadFill else {
+            if cropRect != .full {
+                cropRect = .full
+            }
+            return
+        }
         guard selectedMonitor < monitors.count,
               let size = CropRect.parseMonitorSize(monitors[selectedMonitor]) else { return }
         let next = CropRect.ipadFill(monitorWidth: size.width, monitorHeight: size.height, stageSize: stageSize)
@@ -1339,6 +1515,7 @@ struct ContentView: View {
         userLockedCrop = false
         virtualDisplayActive = false
         zenMode = false
+        showHud = false
         showNumpad = false
         showPieMenu = false
         showCropOverlay = false
@@ -1555,7 +1732,8 @@ private struct CustomHoldComboButton: View {
 
 struct ExpressKeysBar: View {
     @Binding var toolMode: PenToolMode
-    @Binding var appProfile: AppProfile
+    @Binding var profileId: String
+    let customProfiles: [CustomAppProfile]
     @Binding var blenderMode: BlenderWorkspaceMode
     @Binding var dockPosition: MenuDockPosition
     let customKeys: [CustomExpressKey]
@@ -1577,7 +1755,9 @@ struct ExpressKeysBar: View {
     private var isHorizontal: Bool { dockPosition == .top || dockPosition == .bottom }
 
     private var profileBadgeTitle: String {
-        appProfile == .blender ? blenderMode.rawValue : appProfile.rawValue
+        if profileId == AppProfile.blender.rawValue { return blenderMode.rawValue }
+        if let builtIn = AppProfile(rawValue: profileId) { return builtIn.rawValue }
+        return customProfiles.first { $0.id == profileId }?.name ?? "Profil"
     }
 
     var body: some View {
@@ -1730,10 +1910,10 @@ struct ExpressKeysBar: View {
                 ForEach(BlenderWorkspaceMode.allCases) { mode in
                     Button {
                         haptic()
-                        appProfile = .blender
+                        profileId = AppProfile.blender.rawValue
                         blenderMode = mode
                     } label: {
-                        if appProfile == .blender && blenderMode == mode {
+                        if profileId == AppProfile.blender.rawValue && blenderMode == mode {
                             Label("Blender · \(mode.rawValue)", systemImage: "checkmark")
                         } else {
                             Text("Blender · \(mode.rawValue)")
@@ -1745,12 +1925,28 @@ struct ExpressKeysBar: View {
                 ForEach(AppProfile.allCases.filter { $0 != .blender }) { prof in
                     Button {
                         haptic()
-                        appProfile = prof
+                        profileId = prof.rawValue
                     } label: {
-                        if appProfile == prof {
+                        if profileId == prof.rawValue {
                             Label(prof.rawValue, systemImage: "checkmark")
                         } else {
                             Text(prof.rawValue)
+                        }
+                    }
+                }
+            }
+            if !customProfiles.isEmpty {
+                Section("Egyedi profilok") {
+                    ForEach(customProfiles) { profile in
+                        Button {
+                            haptic()
+                            profileId = profile.id
+                        } label: {
+                            if profileId == profile.id {
+                                Label(profile.name, systemImage: "checkmark")
+                            } else {
+                                Text(profile.name)
+                            }
                         }
                     }
                 }
@@ -1914,6 +2110,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     let useTLS: Bool
     let monitorIndex: Int
     let videoAspect: CGFloat
+    let videoFillsScreen: Bool
     let toolMode: PenToolMode
     let pressureMode: PressureMode
     let pressureCurve: PressureCurveConfig
@@ -1960,7 +2157,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         view.onHardwarePressureChanged = onHardwarePressureChanged
         view.monitorIndex = monitorIndex
         view.videoAspectRatio = videoAspect
-        view.videoFillsScreen = true
+        view.videoFillsScreen = videoFillsScreen
         view.toolMode = toolMode
         view.pressureMode = pressureMode
         view.pressureCurve = pressureCurve
