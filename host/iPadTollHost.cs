@@ -749,8 +749,36 @@ namespace iPadTollHost
             return -1;
         }
 
+        private delegate bool ConsoleCtrlDelegate(int ctrlType);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
+
+        private static ConsoleCtrlDelegate _ctrlHandler;
+        private static TcpListener _listener;
+
+        private static void Shutdown()
+        {
+            _jpegRunning = false;
+            StopNvencStream();
+            try { if (_listener != null) _listener.Stop(); } catch { }
+            foreach (var c in _clients.Keys)
+            {
+                try { c.Tcp.Close(); } catch { }
+            }
+        }
+
         private static void Main(string[] args)
         {
+            _ctrlHandler = (ctrlType) =>
+            {
+                Shutdown();
+                Environment.Exit(0);
+                return true;
+            };
+            SetConsoleCtrlHandler(_ctrlHandler, true);
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => Shutdown();
+
             int port = 8080;
             if (args.Length > 0) int.TryParse(args[0], out port);
 
@@ -764,15 +792,15 @@ namespace iPadTollHost
             NativeWin32.Init();
             _monitors = NativeWin32.RefreshMonitors();
 
-            var listener = new TcpListener(IPAddress.Any, port);
+            _listener = new TcpListener(IPAddress.Any, port);
             try
             {
-                listener.Start();
+                _listener.Start();
             }
             catch (SocketException)
             {
-                Console.Error.WriteLine("[HIBA] A(z) " + port + " port mar foglalt (valoszinuleg fut egy korabbi iPadTollHost.exe).");
-                Console.Error.WriteLine("Zard be a korabbi ablakot, vagy inditsd masik porton: iPadTollPortable.exe 8081");
+                Console.Error.WriteLine("[HIBA] A(z) " + port + " port mar foglalt (valoszinuleg fut egy korabbi iPadTollPortable.exe).");
+                Console.Error.WriteLine("Leallitashoz futtasd: taskkill /F /IM iPadTollPortable.exe");
                 Console.ReadLine();
                 return;
             }
@@ -785,13 +813,40 @@ namespace iPadTollHost
             {
                 Console.WriteLine(" iPad App IP: " + ip);
             }
+            Console.WriteLine(" Kilepeshez nyomd meg a 'Q' vagy 'Esc' billentyut, vagy zard be az ablakot.");
             Console.WriteLine("==================================================");
+
+            // Listen for Q / Esc in background for clean exit
+            Task.Run(() =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var key = Console.ReadKey(true);
+                        if (key.Key == ConsoleKey.Q || key.Key == ConsoleKey.Escape)
+                        {
+                            Console.WriteLine("Leallitas...");
+                            Shutdown();
+                            Environment.Exit(0);
+                        }
+                    }
+                }
+                catch { }
+            });
 
             while (true)
             {
-                TcpClient tcp = listener.AcceptTcpClient();
-                tcp.NoDelay = true;
-                Task.Run(() => HandleConnection(tcp));
+                try
+                {
+                    TcpClient tcp = _listener.AcceptTcpClient();
+                    tcp.NoDelay = true;
+                    Task.Run(() => HandleConnection(tcp));
+                }
+                catch
+                {
+                    break;
+                }
             }
         }
 
