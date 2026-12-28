@@ -1,8 +1,22 @@
-certs/
-node_modules/
+# Build artifacts
+*.ipa
 *.exe
+Payload/
 ios_client/build/
 ios_client/Payload/
+
+# Xcode & macOS
 ios_client/*.xcodeproj/
-ios_client/*.ipa
+xcuserdata/
 .DS_Store
+
+# Signing keys & certificates
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.pfx
+certs/
+
+# Dependencies
+node_modules/

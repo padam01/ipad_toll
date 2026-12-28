@@ -6,23 +6,88 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach assets to'
+        description: 'Release tag to attach assets to (e.g. v1.2.0)'
         required: true
-        default: 'v1.0.0'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  build-ipa:
-    runs-on: macos-latest
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate release tag format
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          regex='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $regex ]]; then
+            echo "Error: Invalid release tag '$TAG'. Expected semver format matching $regex." >&2
+            exit 1
+          fi
+          echo "Validated release tag: $TAG"
+
+  build-ipa:
+    needs: [validate]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Stamp version in ios_client/project.yml
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          regex='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $regex ]]; then
+            echo "Error: Invalid release tag '$TAG'." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          SHORT_VERSION="${VERSION%%-*}"
+          export SHORT_VERSION
+          python3 - <<'PY'
+          import os, re
+          path = "ios_client/project.yml"
+          short_ver = os.environ["SHORT_VERSION"]
+          build_num = os.environ.get("BUILD_NUMBER", "1")
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+          text, count = re.subn(
+              r'(CFBundleShortVersionString:\s*)(?:"[^"]*"|[^\s#]+)',
+              rf'\g<1>"{short_ver}"',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Failed to stamp CFBundleShortVersionString in ios_client/project.yml")
+          text, _ = re.subn(
+              r'(CFBundleVersion:\s*)(?:"[^"]*"|[^\s#]+)',
+              rf'\g<1>"{build_num}"',
+              text,
+              count=1,
+          )
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
+          echo "Stamped CFBundleShortVersionString=$SHORT_VERSION, CFBundleVersion=$BUILD_NUMBER"
+
       - name: Install XcodeGen
         run: brew install xcodegen
+
       - name: Generate Xcode project
         working-directory: ios_client
         run: xcodegen generate
+
       - name: Build unsigned .app
         working-directory: ios_client
         run: |
@@ -37,46 +102,89 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             clean build
+
       - name: Package .ipa
         working-directory: ios_client
         run: |
+          rm -rf Payload iPadTollNative-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/iPadTollNative.app Payload/
           zip -r -y iPadTollNative-unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
         with:
           name: ipa-asset
           path: ios_client/iPadTollNative-unsigned.ipa
 
   build-win:
+    needs: [validate]
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
       - name: Compile iPadTollPortable.exe
         shell: cmd
         run: |
-          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /platform:x64 /r:System.Drawing.dll /out:iPadTollPortable.exe host\iPadTollHost.cs
-      - uses: actions/upload-artifact@v4
+          %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /platform:x64 /r:System.Drawing.dll /out:iPadTollPortable.exe host\iPadTollHost.cs
+
+      - name: Upload Windows host artifact
+        uses: actions/upload-artifact@v4
         with:
           name: win-asset
           path: iPadTollPortable.exe
 
   attach-release:
-    needs: [build-ipa, build-win]
+    needs: [validate, build-ipa, build-win]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Download IPA artifact
+        uses: actions/download-artifact@v4
         with:
           name: ipa-asset
           path: dist
-      - uses: actions/download-artifact@v4
+
+      - name: Download Windows host artifact
+        uses: actions/download-artifact@v4
         with:
           name: win-asset
           path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cp start_fast.bat dist/start_fast.bat
+          (
+            cd dist
+            sha256sum iPadTollNative-unsigned.ipa iPadTollPortable.exe start_fast.bat > SHA256SUMS.txt
+          )
+          rm -f dist/start_fast.bat
+          cat dist/SHA256SUMS.txt
+
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag || 'v1.0.0' }}"
-          gh release upload "$TAG" dist/iPadTollNative-unsigned.ipa dist/iPadTollPortable.exe start_fast.bat --clobber
+          regex='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $regex ]]; then
+            echo "Error: Invalid release tag '$TAG'." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" \
+            dist/iPadTollNative-unsigned.ipa \
+            dist/iPadTollPortable.exe \
+            start_fast.bat \
+            dist/SHA256SUMS.txt \
+            --clobber

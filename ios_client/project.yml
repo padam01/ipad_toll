@@ -20,8 +20,10 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "A helyi hálózaton futó Windows PC felderítéséhez és az alacsony késleltetésű kijelző- és tollkapcsolathoz szükséges."
+        NSBonjourServices:
+          - _ipadtoll._tcp
         UIStatusBarHidden: true
         UIRequiresFullScreen: true
     settings:
