@@ -1,9 +1,0 @@
-{
-  "name": "iPad Toll Bridge",
-  "short_name": "iPad Toll",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#0b0d10",
-  "theme_color": "#0b0d10",
-  "orientation": "landscape"
-}

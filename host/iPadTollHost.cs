@@ -761,12 +761,12 @@ namespace iPadTollHost
             }
 
             Console.WriteLine("==================================================");
-            Console.WriteLine(" iPad Toll Native Host (C# x64 Zero-Overhead)");
+            Console.WriteLine(" iPad Toll Portable Host (100% Nativ, 0 Bongeszo)");
             Console.WriteLine("==================================================");
-            Console.WriteLine(" 1) PC (Chrome/Edge): http://localhost:" + port + "/sender");
+            Console.WriteLine(" Port: " + port);
             foreach (var ip in GetLanIps())
             {
-                Console.WriteLine(" 2) iPad (Natív/Safari): http://" + ip + ":" + port + "/");
+                Console.WriteLine(" iPad App IP: " + ip);
             }
             Console.WriteLine("==================================================");
 
@@ -857,50 +857,9 @@ namespace iPadTollHost
 
         private static void ServeHttpFile(NetworkStream stream, string urlPath)
         {
-            string resName = "ipad.html";
-            if (urlPath == "/sender") resName = "sender.html";
-            else if (urlPath == "/manifest.json") resName = "manifest.json";
-            else if (urlPath != "/" && urlPath != "/ipad")
-            {
-                resName = urlPath.TrimStart('/');
-            }
-
-            byte[] body = null;
-            string filePath = Path.Combine(_publicDir, resName.Replace('/', Path.DirectorySeparatorChar));
-            if (Directory.Exists(_publicDir) && File.Exists(filePath))
-            {
-                body = File.ReadAllBytes(filePath);
-            }
-            else
-            {
-                using (Stream rs = typeof(Program).Assembly.GetManifestResourceStream(resName))
-                {
-                    if (rs != null)
-                    {
-                        using (var ms = new MemoryStream())
-                        {
-                            rs.CopyTo(ms);
-                            body = ms.ToArray();
-                        }
-                    }
-                }
-            }
-
-            if (body == null)
-            {
-                byte[] notFound = Encoding.UTF8.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot found");
-                stream.Write(notFound, 0, notFound.Length);
-                return;
-            }
-
-            string ext = Path.GetExtension(resName).ToLowerInvariant();
-            string mime = ext == ".html" ? "text/html; charset=utf-8"
-                        : ext == ".json" ? "application/json; charset=utf-8"
-                        : ext == ".js" ? "application/javascript; charset=utf-8"
-                        : "application/octet-stream";
-
+            byte[] body = Encoding.UTF8.GetBytes("iPad Toll Portable Host fut. Csatlakozz a nativ iPad appbol!");
             byte[] head = Encoding.UTF8.GetBytes(
-                "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
             stream.Write(head, 0, head.Length);
             stream.Write(body, 0, body.Length);
             stream.Flush();
@@ -1086,14 +1045,6 @@ namespace iPadTollHost
             else if (type == "stop-nvenc")
             {
                 StopNvencStream();
-            }
-            else if (type == "offer" || type == "answer" || type == "ice")
-            {
-                string targetRole = client.Role == "sender" ? "ipad" : "sender";
-                foreach (var c in _clients.Keys)
-                {
-                    if (c != client && c.Role == targetRole) c.SendText(raw);
-                }
             }
         }
     }

@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 enum BlenderWorkspaceMode: String, CaseIterable, Identifiable {
     case sculpt = "Sculpt"
@@ -20,7 +19,6 @@ struct ContentView: View {
     @AppStorage("pcHost") private var pcHost: String = "192.168.1.50"
     @AppStorage("pcPort") private var pcPort: String = "8080"
     @AppStorage("quickKeysLeft") private var quickKeysLeft: Bool = true
-    @AppStorage("useNativeNvenc") private var useNativeNvenc: Bool = true
 
     @State private var connected = false
     @State private var videoAspect: CGFloat = 16.0 / 9.0
@@ -55,7 +53,7 @@ struct ContentView: View {
                     .foregroundColor(.cyan)
                 Text("iPad Toll — Wacom / Astropad Mód")
                     .font(.title.bold())
-                Text("Natív Apple Pencil Hover, 240Hz Nyomásgörbe, ExpressKeys, 2-ujjas Zoom & Blender Orbit")
+                Text("Natív Apple Pencil Hover, 240Hz Nyomásgörbe, ExpressKeys, Blender Orbit/Zoom & Natív PC Stream")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -72,9 +70,6 @@ struct ContentView: View {
                         .frame(width: 80)
                 }
 
-                Toggle("Natív PC NVENC stream (böngésző nélkül, ffmpeg kell)", isOn: $useNativeNvenc)
-                    .frame(maxWidth: 360)
-
                 Button("Csatlakozás") {
                     connected = true
                 }
@@ -84,27 +79,19 @@ struct ContentView: View {
             .padding()
         } else {
             ZStack {
-                if useNativeNvenc {
-                    NativeVideoRepresentable(
-                        host: pcHost,
-                        port: Int(pcPort) ?? 8080,
-                        monitor: selectedMonitor,
-                        onError: { err in statusText = err },
-                        onAspect: { asp in
-                            videoAspect = asp
-                            overlayRef?.videoAspectRatio = asp
-                        }
-                    )
-                    .scaleEffect(zoomScale, anchor: .center)
-                    .offset(panOffset)
-                    .ignoresSafeArea()
-                } else {
-                    // Hardware WebRTC video stream scaled/panned with local pinch-zoom
-                    WebRTCVideoView(urlString: "http://\(pcHost):\(pcPort)/?videoOnly=1")
-                        .scaleEffect(zoomScale, anchor: .center)
-                        .offset(panOffset)
-                        .ignoresSafeArea()
-                }
+                NativeVideoRepresentable(
+                    host: pcHost,
+                    port: Int(pcPort) ?? 8080,
+                    monitor: selectedMonitor,
+                    onError: { err in statusText = err },
+                    onAspect: { asp in
+                        videoAspect = asp
+                        overlayRef?.videoAspectRatio = asp
+                    }
+                )
+                .scaleEffect(zoomScale, anchor: .center)
+                .offset(panOffset)
+                .ignoresSafeArea()
 
                 // Native Apple Pencil Hover, Pressure & Multi-touch overlay
                 PencilOverlayRepresentable(
@@ -471,26 +458,6 @@ struct ExpressKeysBar: View {
         }
         .buttonStyle(.plain)
     }
-}
-
-struct WebRTCVideoView: UIViewRepresentable {
-    let urlString: String
-
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        let wv = WKWebView(frame: .zero, configuration: config)
-        wv.isUserInteractionEnabled = false
-        wv.backgroundColor = .black
-        wv.isOpaque = true
-        if let url = URL(string: urlString) {
-            wv.load(URLRequest(url: url))
-        }
-        return wv
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
 struct PencilOverlayRepresentable: UIViewRepresentable {

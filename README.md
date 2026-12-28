@@ -1,17 +1,14 @@
-# iPad Toll — Wacom / Astropad Studio Mód (Natív C# Host + Natív iPadOS)
+# iPad Toll — 100% Natív Wacom / Astropad Studio Mód (Böngésző nélkül)
 
-Alacsony késleltetésű vezeték nélküli képernyő- és **Apple Pencil (Hover + 240 Hz Nyomás + Dőlés + ExpressKeys)** vezérlés Windows PC-hez (pl. Blenderhez).
+Alacsony késleltetésű, teljesen natív képernyő- és **Apple Pencil (Hover + 240 Hz Nyomás + Dőlés + ExpressKeys + Orbit/Zoom)** vezérlés Windows PC-hez (pl. Blenderhez), **böngésző és külső letöltések nélkül**.
 
 ## Struktúra
-- `host/iPadTollHost.cs` / `iPadTollHost.exe` — Natív x64 C# szerver (HTTP + WebSocket + közvetlen Win32 `InjectSyntheticPointerInput` & `SendInput`).
-- `start_fast.bat` — Gyors indító (szükség esetén újrafordítja és elindítja `iPadTollHost.exe`-t).
-- `public/sender.html` — PC-s WebRTC küldő (Chrome/Edge `getDisplayMedia` + NVENC H.264).
-- `public/ipad.html` — WebRTC videó megjelenítő (`?videoOnly=1` a natív iPad appba ágyazva).
-- `ios_client/` — Natív iPadOS (SwiftUI + `UIHoverGestureRecognizer` + ExpressKeys) forráskód és XcodeGen konfig.
+- `iPadTollPortable.exe` / `host/iPadTollHost.cs` — Egyetlen hordozható x64 C# alkalmazás (beépített `BitBlt+JPEG` vagy opcionális `ffmpeg` NVENC stream + közvetlen Win32 `InjectSyntheticPointerInput` & `SendInput`).
+- `start_fast.bat` — Indító / újrafordító.
+- `ios_client/` — Natív iPadOS alkalmazás (SwiftUI + `UIHoverGestureRecognizer` + `NativeH264View` + ExpressKeys).
 - `.github/workflows/build-ios.yml` — Automatikus GitHub Actions `.ipa` fordító.
 
 ## Használat
-1. Indítsd el a Windows PC-n a `start_fast.bat` fájlt (vagy `.\iPadTollHost.exe`).
-2. **PC-n (Chrome vagy Edge):** Nyisd meg a `http://localhost:8080/sender` címet, és indítsd el a képernyőmegosztást.
-3. **iPaden:** Nyisd meg a telepített **iPad Toll** natív appot, add meg a PC LAN IP címét, és válaszd a **Csatlakozás** gombot.
-4. **Blender:** `Edit > Preferences > Input > Tablet > Tablet API` → **Windows Ink**.
+1. Indítsd el a Windows PC-n az **`iPadTollPortable.exe`**-t (vagy `start_fast.bat`).
+2. Nyisd meg az iPaden a telepített **iPad Toll** natív appot, írd be a kiírt PC IP címet, és nyomj **Csatlakozás**-t.
+3. **Blender:** `Edit > Preferences > Input > Tablet > Tablet API` → **Windows Ink**.
