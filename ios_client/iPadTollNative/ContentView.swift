@@ -9,6 +9,21 @@ enum BlenderWorkspaceMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum MenuDockPosition: String, CaseIterable, Identifiable {
+    case left = "Bal"
+    case right = "Jobb"
+    case top = "Fent"
+    case bottom = "Lent"
+
+    var id: String { rawValue }
+
+    var next: MenuDockPosition {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
+    }
+}
+
 struct QuickKeyItem: Identifiable {
     let id = UUID()
     let label: String
@@ -18,7 +33,7 @@ struct QuickKeyItem: Identifiable {
 struct ContentView: View {
     @AppStorage("pcHost") private var pcHost: String = "192.168.1.50"
     @AppStorage("pcPort") private var pcPort: String = "8080"
-    @AppStorage("quickKeysLeft") private var quickKeysLeft: Bool = true
+    @AppStorage("menuDockRaw") private var menuDockRaw: String = MenuDockPosition.left.rawValue
 
     @State private var connected = false
     @State private var videoAspect: CGFloat = 16.0 / 9.0
@@ -44,6 +59,10 @@ struct ContentView: View {
     @State private var shiftHeld = false
     @State private var ctrlHeld = false
     @State private var altHeld = false
+
+    private var menuDock: MenuDockPosition {
+        get { MenuDockPosition(rawValue: menuDockRaw) ?? .left }
+    }
 
     var body: some View {
         if !connected {
@@ -179,23 +198,33 @@ struct ContentView: View {
                     Spacer()
                 }
 
-                // Astropad / Wacom ExpressKeys Sidebar
+                // Astropad / Wacom ExpressKeys Bar (Left / Right / Top / Bottom)
                 if showQuickKeys {
-                    HStack {
-                        if !quickKeysLeft { Spacer() }
-                        ExpressKeysBar(
-                            toolMode: $toolMode,
-                            blenderMode: $blenderMode,
-                            shiftHeld: $shiftHeld,
-                            ctrlHeld: $ctrlHeld,
-                            altHeld: $altHeld,
-                            onKeyDown: { overlayRef?.sendKeyDown($0) },
-                            onKeyUp: { overlayRef?.sendKeyUp($0) },
-                            onKeyCombo: { overlayRef?.sendKeyCombo($0) },
-                            onWheel: { overlayRef?.sendWheel($0) }
-                        )
-                        .padding(.horizontal, 8)
-                        if quickKeysLeft { Spacer() }
+                    let bar = ExpressKeysBar(
+                        toolMode: $toolMode,
+                        blenderMode: $blenderMode,
+                        dockPosition: Binding(
+                            get: { MenuDockPosition(rawValue: menuDockRaw) ?? .left },
+                            set: { menuDockRaw = $0.rawValue }
+                        ),
+                        shiftHeld: $shiftHeld,
+                        ctrlHeld: $ctrlHeld,
+                        altHeld: $altHeld,
+                        onKeyDown: { overlayRef?.sendKeyDown($0) },
+                        onKeyUp: { overlayRef?.sendKeyUp($0) },
+                        onKeyCombo: { overlayRef?.sendKeyCombo($0) },
+                        onWheel: { overlayRef?.sendWheel($0) }
+                    )
+
+                    switch menuDock {
+                    case .left:
+                        HStack { bar.padding(.leading, 8); Spacer() }
+                    case .right:
+                        HStack { Spacer(); bar.padding(.trailing, 8) }
+                    case .top:
+                        VStack { bar.padding(.top, 52); Spacer() }
+                    case .bottom:
+                        VStack { Spacer(); bar.padding(.bottom, 10) }
                     }
                 }
             }
@@ -249,8 +278,13 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        Section("Elrendezés") {
-                            Toggle("ExpressKeys bal oldalon (jobbkezes)", isOn: $quickKeysLeft)
+                        Section("Menü pozíciója") {
+                            Picker("ExpressKeys helye", selection: $menuDockRaw) {
+                                ForEach(MenuDockPosition.allCases) { pos in
+                                    Text(pos.rawValue).tag(pos.rawValue)
+                                }
+                            }
+                            .pickerStyle(.segmented)
                         }
                         Section("Kézmozdulatok") {
                             Text("2 ujj csípés / húzás: Helyi nagyítás")
@@ -270,9 +304,37 @@ struct ContentView: View {
     }
 }
 
+struct ExpressTapButtonStyle: ButtonStyle {
+    var active: Bool = false
+    var tint: Color = .cyan
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(
+                        configuration.isPressed
+                            ? tint.opacity(0.55)
+                            : (active ? tint.opacity(0.28) : Color.white.opacity(0.08))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(
+                        configuration.isPressed ? tint : (active ? tint.opacity(0.9) : Color.white.opacity(0.12)),
+                        lineWidth: configuration.isPressed ? 1.8 : 1.0
+                    )
+            )
+            .shadow(color: configuration.isPressed ? tint.opacity(0.6) : .clear, radius: 6)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
 struct ExpressKeysBar: View {
     @Binding var toolMode: PenToolMode
     @Binding var blenderMode: BlenderWorkspaceMode
+    @Binding var dockPosition: MenuDockPosition
     @Binding var shiftHeld: Bool
     @Binding var ctrlHeld: Bool
     @Binding var altHeld: Bool
@@ -281,6 +343,12 @@ struct ExpressKeysBar: View {
     let onKeyUp: (Int) -> Void
     let onKeyCombo: ([Int]) -> Void
     let onWheel: (Int) -> Void
+
+    @State private var lastTriggeredId: String? = nil
+
+    private var isHorizontal: Bool {
+        dockPosition == .top || dockPosition == .bottom
+    }
 
     private var modeKeys: [QuickKeyItem] {
         switch blenderMode {
@@ -328,100 +396,175 @@ struct ExpressKeysBar: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 6) {
-                // Blender Mode Switcher
-                Menu {
-                    ForEach(BlenderWorkspaceMode.allCases) { mode in
-                        Button {
-                            blenderMode = mode
-                        } label: {
-                            if blenderMode == mode {
-                                Label(mode.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(mode.rawValue)
-                            }
-                        }
-                    }
+        Group {
+            if isHorizontal {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) { barContent }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                }
+                .frame(maxWidth: 820)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 7) { barContent }
+                        .padding(8)
+                }
+                .frame(maxHeight: 580)
+            }
+        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 12, x: 0, y: 4)
+    }
+
+    @ViewBuilder
+    private var barContent: some View {
+        // Quick Dock Position Switcher
+        Button {
+            haptic()
+            withAnimation(.spring(response: 0.25)) {
+                dockPosition = dockPosition.next
+            }
+        } label: {
+            Image(systemName: dockIcon)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 52, height: 26)
+                .foregroundColor(.white.opacity(0.9))
+        }
+        .buttonStyle(ExpressTapButtonStyle(tint: .white))
+
+        // Blender Mode Switcher
+        Menu {
+            ForEach(BlenderWorkspaceMode.allCases) { mode in
+                Button {
+                    haptic()
+                    blenderMode = mode
                 } label: {
-                    Text(blenderMode.rawValue)
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 48, height: 24)
-                        .background(Color.orange.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.orange, lineWidth: 1))
-                }
-
-                // Pen / Mouse modes
-                modeButton(title: "Toll", icon: "pencil", active: toolMode == .pen, tint: .cyan) {
-                    toolMode = .pen
-                }
-                modeButton(title: "Radír", icon: "eraser", active: toolMode == .eraser, tint: .pink) {
-                    toolMode = (toolMode == .eraser) ? .pen : .eraser
-                }
-                holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow) { down in
-                    toolMode = down ? .middleMouse : .pen
-                }
-                holdModeButton(title: "Jobb", icon: "computermouse", active: toolMode == .rightMouse, tint: .orange) { down in
-                    toolMode = down ? .rightMouse : .pen
-                }
-
-                Divider().frame(width: 36)
-
-                // Momentary Modifiers
-                holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10)
-                holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11)
-                holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12)
-
-                Divider().frame(width: 36)
-
-                // Dynamic Blender Mode Keys
-                ForEach(modeKeys) { item in
-                    tapButton(item.label) { onKeyCombo(item.vks) }
-                }
-
-                Divider().frame(width: 36)
-
-                tapButton("Undo") { onKeyCombo([0x11, 0x5A]) }
-                tapButton("Redo") { onKeyCombo([0x11, 0x10, 0x5A]) }
-                HStack(spacing: 4) {
-                    tapButton("+") { onWheel(120) }
-                    tapButton("-") { onWheel(-120) }
+                    if blenderMode == mode {
+                        Label(mode.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(mode.rawValue)
+                    }
                 }
             }
-            .padding(7)
+        } label: {
+            HStack(spacing: 3) {
+                Text(blenderMode.rawValue)
+                    .font(.system(size: 11, weight: .bold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .frame(width: 56, height: 28)
+            .foregroundColor(.orange)
+            .background(Color.orange.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.85), lineWidth: 1.2))
         }
-        .frame(maxHeight: 540)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.white.opacity(0.15), lineWidth: 1)
-        )
+
+        // Pen / Mouse modes
+        modeButton(title: "Toll", icon: "pencil.tip", active: toolMode == .pen, tint: .cyan) {
+            toolMode = .pen
+        }
+        modeButton(title: "Radír", icon: "eraser.fill", active: toolMode == .eraser, tint: .pink) {
+            toolMode = (toolMode == .eraser) ? .pen : .eraser
+        }
+        holdModeButton(title: "Orbit", icon: "rotate.3d", active: toolMode == .middleMouse, tint: .yellow) { down in
+            toolMode = down ? .middleMouse : .pen
+        }
+        holdModeButton(title: "Jobb", icon: "computermouse.fill", active: toolMode == .rightMouse, tint: .orange) { down in
+            toolMode = down ? .rightMouse : .pen
+        }
+
+        barDivider
+
+        // Momentary Modifiers (hold while sculpting/orbiting)
+        holdKeyButton(title: "Shift", held: $shiftHeld, vk: 0x10)
+        holdKeyButton(title: "Ctrl", held: $ctrlHeld, vk: 0x11)
+        holdKeyButton(title: "Alt", held: $altHeld, vk: 0x12)
+
+        barDivider
+
+        // Dynamic Blender Mode Keys
+        ForEach(modeKeys) { item in
+            tapButton(item.label, id: "m_\(item.label)") { onKeyCombo(item.vks) }
+        }
+
+        barDivider
+
+        tapButton("Undo", id: "undo") { onKeyCombo([0x11, 0x5A]) }
+        tapButton("Redo", id: "redo") { onKeyCombo([0x11, 0x10, 0x5A]) }
+        HStack(spacing: 4) {
+            tapButton("+", id: "zp", width: 25) { onWheel(120) }
+            tapButton("-", id: "zm", width: 25) { onWheel(-120) }
+        }
+    }
+
+    @ViewBuilder
+    private var barDivider: some View {
+        if isHorizontal {
+            Divider().frame(height: 28)
+        } else {
+            Divider().frame(width: 40)
+        }
+    }
+
+    private var dockIcon: String {
+        switch dockPosition {
+        case .left: return "rectangle.lefthalf.inset.filled"
+        case .right: return "rectangle.righthalf.inset.filled"
+        case .top: return "rectangle.tophalf.inset.filled"
+        case .bottom: return "rectangle.bottomhalf.inset.filled"
+        }
+    }
+
+    private func haptic() {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
     }
 
     private func modeButton(title: String, icon: String, active: Bool, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            haptic()
+            action()
+        } label: {
             VStack(spacing: 2) {
-                Image(systemName: icon).font(.caption)
-                Text(title).font(.system(size: 10, weight: .semibold))
+                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                Text(title).font(.system(size: 10, weight: .bold))
             }
-            .frame(width: 48, height: 34)
-            .background(active ? tint.opacity(0.32) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? tint : .clear, lineWidth: 1.2))
+            .foregroundColor(active ? .white : .white.opacity(0.82))
+            .frame(width: 54, height: 38)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ExpressTapButtonStyle(active: active, tint: tint))
     }
 
     private func holdModeButton(title: String, icon: String, active: Bool, tint: Color, onChange: @escaping (Bool) -> Void) -> some View {
         VStack(spacing: 2) {
-            Image(systemName: icon).font(.caption)
-            Text(title).font(.system(size: 10, weight: .semibold))
+            Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+            Text(title).font(.system(size: 10, weight: .bold))
         }
-        .frame(width: 48, height: 34)
-        .background(active ? tint.opacity(0.35) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? tint : .clear, lineWidth: 1.2))
+        .foregroundColor(active ? .white : .white.opacity(0.85))
+        .frame(width: 54, height: 38)
+        .scaleEffect(active ? 0.92 : 1.0)
+        .background(
+            RoundedRectangle(cornerRadius: 9)
+                .fill(active ? tint.opacity(0.5) : Color.white.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(active ? tint : Color.white.opacity(0.12), lineWidth: active ? 1.8 : 1.0)
+        )
+        .shadow(color: active ? tint.opacity(0.55) : .clear, radius: 6)
+        .animation(.easeOut(duration: 0.08), value: active)
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !active { onChange(true) } }
+                .onChanged { _ in
+                    if !active {
+                        haptic()
+                        onChange(true)
+                    }
+                }
                 .onEnded { _ in onChange(false) }
         )
     }
@@ -429,13 +572,24 @@ struct ExpressKeysBar: View {
     private func holdKeyButton(title: String, held: Binding<Bool>, vk: Int) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .bold))
-            .frame(width: 48, height: 28)
-            .background(held.wrappedValue ? Color.blue.opacity(0.5) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(held.wrappedValue ? Color.blue : .clear, lineWidth: 1))
+            .foregroundColor(held.wrappedValue ? .white : .white.opacity(0.88))
+            .frame(width: 54, height: 30)
+            .scaleEffect(held.wrappedValue ? 0.92 : 1.0)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(held.wrappedValue ? Color.blue.opacity(0.65) : Color.white.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(held.wrappedValue ? Color.cyan : Color.white.opacity(0.12), lineWidth: held.wrappedValue ? 1.8 : 1.0)
+            )
+            .shadow(color: held.wrappedValue ? Color.blue.opacity(0.6) : .clear, radius: 6)
+            .animation(.easeOut(duration: 0.08), value: held.wrappedValue)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
                         if !held.wrappedValue {
+                            haptic()
                             held.wrappedValue = true
                             onKeyDown(vk)
                         }
@@ -449,14 +603,24 @@ struct ExpressKeysBar: View {
             )
     }
 
-    private func tapButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func tapButton(_ title: String, id: String, width: CGFloat = 54, action: @escaping () -> Void) -> some View {
+        let isRecent = (lastTriggeredId == id)
+        return Button {
+            haptic()
+            lastTriggeredId = id
+            action()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                if lastTriggeredId == id {
+                    lastTriggeredId = nil
+                }
+            }
+        } label: {
             Text(title)
-                .font(.system(size: 10, weight: .medium))
-                .frame(minWidth: 22, maxWidth: 48, minHeight: 24)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: width, height: 28)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ExpressTapButtonStyle(active: isRecent, tint: .cyan))
     }
 }
 
