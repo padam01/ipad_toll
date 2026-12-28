@@ -510,6 +510,8 @@ namespace iPadTollHost
         private static readonly object _ffmpegLock = new object();
         private static Process _ffmpegProc;
         private static volatile bool _jpegRunning = false;
+        private static int _lastEncodeMs = 0;
+        private static int _currentFps = 0;
         private static byte[] _lastSps;
         private static byte[] _lastPps;
 
@@ -542,6 +544,9 @@ namespace iPadTollHost
                 int frameDelayMs = Math.Max(8, 1000 / Math.Max(10, Math.Min(60, fps)));
 
                 Console.WriteLine("[PortableVideo] Built-in BitBlt+JPEG stream started (monitor=" + monitorIndex + ", fps=" + fps + ", q=" + quality + ")");
+
+                int frameCount = 0;
+                var fpsTimer = Stopwatch.StartNew();
 
                 while (_jpegRunning)
                 {
@@ -588,6 +593,14 @@ namespace iPadTollHost
                                 }
 
                                 byte[] packet = ms.ToArray();
+                                _lastEncodeMs = (int)sw.ElapsedMilliseconds;
+                                frameCount++;
+                                if (fpsTimer.ElapsedMilliseconds >= 1000)
+                                {
+                                    _currentFps = (int)Math.Round(frameCount * 1000.0 / fpsTimer.ElapsedMilliseconds);
+                                    frameCount = 0;
+                                    fpsTimer.Restart();
+                                }
                                 foreach (var c in _clients.Keys)
                                 {
                                     if (c.Role == "ipad-video") c.SendBinary(packet);
@@ -1117,6 +1130,12 @@ namespace iPadTollHost
             else if (type == "stop-nvenc")
             {
                 StopNvencStream();
+            }
+            else if (type == "ping")
+            {
+                Match mT = Regex.Match(raw, "\"t\"\\s*:\\s*([0-9.]+)");
+                string tVal = mT.Success ? mT.Groups[1].Value : "0";
+                client.SendText("{\"type\":\"pong\",\"t\":" + tVal + ",\"encMs\":" + _lastEncodeMs + ",\"fps\":" + _currentFps + "}");
             }
         }
     }

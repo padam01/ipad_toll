@@ -14,9 +14,15 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
     var onError: ((String) -> Void)?
     var onVideoAspect: ((CGFloat) -> Void)?
+    var onTelemetry: ((Int, Int) -> Void)? // (latencyMs, fps)
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
+    private var pingTimer: Timer?
+    private var lastDecodeMs: Double = 0
+    private var localFrameCount: Int = 0
+    private var lastFpsTimestamp: CFTimeInterval = CACurrentMediaTime()
+    private var localFps: Int = 0
 
     private var spsData: Data?
     private var ppsData: Data?
@@ -63,9 +69,19 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         let start = "{\"type\":\"start-nvenc\",\"monitor\":\(monitor),\"fps\":\(fps),\"mbps\":\(mbps)}"
         webSocketTask?.send(.string(reg)) { _ in }
         webSocketTask?.send(.string(start)) { _ in }
+
+        pingTimer?.invalidate()
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let nowMs = CACurrentMediaTime() * 1000.0
+            let ping = String(format: "{\"type\":\"ping\",\"t\":%.2f}", nowMs)
+            self.webSocketTask?.send(.string(ping)) { _ in }
+        }
     }
 
     func disconnect() {
+        pingTimer?.invalidate()
+        pingTimer = nil
         webSocketTask?.send(.string("{\"type\":\"stop-nvenc\"}")) { _ in }
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
@@ -85,6 +101,18 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                         DispatchQueue.main.async {
                             self.onError?(text)
                         }
+                    } else if text.contains("\"type\":\"pong\""),
+                              let data = text.data(using: .utf8),
+                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let tSent = json["t"] as? Double {
+                        let rtt = max(0, (CACurrentMediaTime() * 1000.0) - tSent)
+                        let encMs = (json["encMs"] as? Double) ?? Double(json["encMs"] as? Int ?? 0)
+                        let hostFps = (json["fps"] as? Int) ?? 0
+                        let totalMs = Int((rtt / 2.0 + encMs + self.lastDecodeMs).rounded())
+                        let fpsOut = hostFps > 0 ? hostFps : self.localFps
+                        DispatchQueue.main.async {
+                            self.onTelemetry?(totalMs, fpsOut)
+                        }
                     }
                 @unknown default:
                     break
@@ -103,7 +131,16 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
 
         if kind == 0x02 {
             // Built-in zero-download BitBlt+JPEG frame
+            let t0 = CACurrentMediaTime()
             if let img = UIImage(data: payload) {
+                lastDecodeMs = (CACurrentMediaTime() - t0) * 1000.0
+                localFrameCount += 1
+                let now = CACurrentMediaTime()
+                if now - lastFpsTimestamp >= 1.0 {
+                    localFps = Int((Double(localFrameCount) / (now - lastFpsTimestamp)).rounded())
+                    localFrameCount = 0
+                    lastFpsTimestamp = now
+                }
                 let aspect = img.size.width / max(1, img.size.height)
                 DispatchQueue.main.async {
                     if self.jpegImageView.isHidden {
@@ -234,11 +271,13 @@ struct NativeVideoRepresentable: UIViewRepresentable {
     let monitor: Int
     let onError: (String) -> Void
     let onAspect: (CGFloat) -> Void
+    let onTelemetry: (Int, Int) -> Void
 
     func makeUIView(context: Context) -> NativeH264View {
         let v = NativeH264View()
         v.onError = onError
         v.onVideoAspect = onAspect
+        v.onTelemetry = onTelemetry
         v.connect(host: host, port: port, monitor: monitor)
         return v
     }

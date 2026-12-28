@@ -38,6 +38,8 @@ struct ContentView: View {
     @State private var connected = false
     @State private var videoAspect: CGFloat = 16.0 / 9.0
     @State private var statusText = "Nincs csatlakoztatva"
+    @State private var latencyMs: Int = 0
+    @State private var streamFps: Int = 0
     @State private var monitors: [String] = ["0"]
     @State private var selectedMonitor = 0
     @State private var showHud = true
@@ -113,6 +115,10 @@ struct ContentView: View {
                     onAspect: { asp in
                         videoAspect = asp
                         overlayRef?.videoAspectRatio = asp
+                    },
+                    onTelemetry: { ms, fps in
+                        latencyMs = ms
+                        streamFps = fps
                     }
                 )
                 .scaleEffect(zoomScale, anchor: .center)
@@ -191,6 +197,15 @@ struct ContentView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(.ultraThinMaterial, in: Capsule())
+
+                            if latencyMs > 0 || streamFps > 0 {
+                                Text("\(latencyMs) ms · \(streamFps) FPS")
+                                    .font(.caption.monospaced().bold())
+                                    .foregroundColor(latencyMs < 25 ? .green : (latencyMs < 55 ? .yellow : .red))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
 
                             if zoomScale > 1.01 {
                                 Button(String(format: "%.1fx ↺", zoomScale)) {
