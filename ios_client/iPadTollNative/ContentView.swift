@@ -46,10 +46,16 @@ struct ContentView: View {
 
     @State private var toolMode: PenToolMode = .pen
     @State private var blenderMode: BlenderWorkspaceMode = .sculpt
-    @State private var pressureMode: PressureMode = .auto
+    @AppStorage("pressureModeRaw") private var pressureModeRaw: String = PressureMode.auto.rawValue
     @AppStorage("pressureGamma") private var pressureGamma: Double = 1.0
-    @State private var fingerGestureMode: FingerGestureMode = .blenderViewport
-    @State private var doubleTapAction: PencilDoubleTapAction = .toggleEraser
+    @AppStorage("fingerGestureRaw") private var fingerGestureRaw: String = FingerGestureMode.blenderViewport.rawValue
+    @AppStorage("doubleTapRaw") private var doubleTapRaw: String = PencilDoubleTapAction.toggleEraser.rawValue
+    @AppStorage("squeezeRaw") private var squeezeRaw: String = PencilSqueezeAction.toggleOrbit.rawValue
+
+    private var pressureMode: PressureMode { PressureMode(rawValue: pressureModeRaw) ?? .auto }
+    private var fingerGestureMode: FingerGestureMode { FingerGestureMode(rawValue: fingerGestureRaw) ?? .blenderViewport }
+    private var doubleTapAction: PencilDoubleTapAction { PencilDoubleTapAction(rawValue: doubleTapRaw) ?? .toggleEraser }
+    private var squeezeAction: PencilSqueezeAction { PencilSqueezeAction(rawValue: squeezeRaw) ?? .toggleOrbit }
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -122,6 +128,7 @@ struct ContentView: View {
                     pressureGamma: pressureGamma,
                     fingerGestureMode: fingerGestureMode,
                     doubleTapAction: doubleTapAction,
+                    squeezeAction: squeezeAction,
                     onViewReady: { overlayRef = $0 },
                     onStatus: { statusText = $0 },
                     onMonitors: { monitors = $0.isEmpty ? ["0"] : $0 },
@@ -137,8 +144,32 @@ struct ContentView: View {
                             overlayRef?.sendKeyCombo([0x11, 0x5A])
                         case .brushSize:
                             overlayRef?.sendKeyCombo([0x46])
+                        case .brushStrength:
+                            overlayRef?.sendKeyCombo([0x10, 0x46])
                         case .toggleOrbit:
                             toolMode = (toolMode == .middleMouse) ? .pen : .middleMouse
+                        case .rightClick:
+                            toolMode = (toolMode == .rightMouse) ? .pen : .rightMouse
+                        case .none:
+                            break
+                        }
+                    },
+                    onSqueeze: { action in
+                        switch action {
+                        case .toggleOrbit:
+                            toolMode = (toolMode == .middleMouse) ? .pen : .middleMouse
+                        case .brushSize:
+                            overlayRef?.sendKeyCombo([0x46])
+                        case .brushStrength:
+                            overlayRef?.sendKeyCombo([0x10, 0x46])
+                        case .undo:
+                            overlayRef?.sendKeyCombo([0x11, 0x5A])
+                        case .toggleEraser:
+                            toolMode = (toolMode == .eraser) ? .pen : .eraser
+                        case .toggleQuickKeys:
+                            showQuickKeys.toggle()
+                        case .none:
+                            break
                         }
                     }
                 )
@@ -233,9 +264,9 @@ struct ContentView: View {
                 NavigationStack {
                     Form {
                         Section("Wacom Nyomásérzékelés") {
-                            Picker("Nyomás mód", selection: $pressureMode) {
+                            Picker("Nyomás mód", selection: $pressureModeRaw) {
                                 ForEach(PressureMode.allCases) { m in
-                                    Text(m.rawValue).tag(m)
+                                    Text(m.rawValue).tag(m.rawValue)
                                 }
                             }
                             if pressureMode != .off {
@@ -261,22 +292,30 @@ struct ContentView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                        Section("Apple Pencil Gombok (2. gen & Pro)") {
+                            Picker("Dupla koppintás", selection: $doubleTapRaw) {
+                                ForEach(PencilDoubleTapAction.allCases) { a in
+                                    Text(a.rawValue).tag(a.rawValue)
+                                }
+                            }
+                            Picker("Szorítás (Pencil Pro)", selection: $squeezeRaw) {
+                                ForEach(PencilSqueezeAction.allCases) { s in
+                                    Text(s.rawValue).tag(s.rawValue)
+                                }
+                            }
+                            Text("A dupla koppintás Apple Pencil 2 / Pro-n, a szorítás pedig Apple Pencil Pro-n működik. Minden beállítás automatikusan mentődik.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                         Section("Ujjmozdulatok (Orbit & Zoom)") {
-                            Picker("Ujj gesztusok", selection: $fingerGestureMode) {
+                            Picker("Ujj gesztusok", selection: $fingerGestureRaw) {
                                 ForEach(FingerGestureMode.allCases) { g in
-                                    Text(g.rawValue).tag(g)
+                                    Text(g.rawValue).tag(g.rawValue)
                                 }
                             }
                             Text("1 ujj húzás: Blender Orbit (MMB) · 2 ujj húzás: Pan · 2 ujj csípés: Zoom · 2/3 ujj koppintás: Undo/Redo")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                        }
-                        Section("Apple Pencil Dupla Koppintás") {
-                            Picker("Művelet", selection: $doubleTapAction) {
-                                ForEach(PencilDoubleTapAction.allCases) { a in
-                                    Text(a.rawValue).tag(a)
-                                }
-                            }
                         }
                         Section("Menü pozíciója") {
                             Picker("ExpressKeys helye", selection: $menuDockRaw) {
@@ -633,11 +672,13 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
     let pressureGamma: Double
     let fingerGestureMode: FingerGestureMode
     let doubleTapAction: PencilDoubleTapAction
+    let squeezeAction: PencilSqueezeAction
     let onViewReady: (PencilOverlayView) -> Void
     let onStatus: (String) -> Void
     let onMonitors: ([String]) -> Void
     let onTransform: (CGFloat, CGSize) -> Void
     let onDoubleTap: (PencilDoubleTapAction) -> Void
+    let onSqueeze: (PencilSqueezeAction) -> Void
 
     func makeUIView(context: Context) -> PencilOverlayView {
         let v = PencilOverlayView()
@@ -645,12 +686,14 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         v.onMonitorsReceived = onMonitors
         v.onTransformChange = onTransform
         v.onDoubleTapAction = onDoubleTap
+        v.onSqueezeAction = onSqueeze
         v.monitorIndex = monitorIndex
         v.toolMode = toolMode
         v.pressureMode = pressureMode
         v.pressureGamma = pressureGamma
         v.fingerGestureMode = fingerGestureMode
         v.doubleTapAction = doubleTapAction
+        v.squeezeAction = squeezeAction
         v.connect(host: host, port: port)
         DispatchQueue.main.async {
             onViewReady(v)
@@ -665,6 +708,7 @@ struct PencilOverlayRepresentable: UIViewRepresentable {
         uiView.pressureGamma = pressureGamma
         uiView.fingerGestureMode = fingerGestureMode
         uiView.doubleTapAction = doubleTapAction
+        uiView.squeezeAction = squeezeAction
     }
 
     static func dismantleUIView(_ uiView: PencilOverlayView, coordinator: ()) {

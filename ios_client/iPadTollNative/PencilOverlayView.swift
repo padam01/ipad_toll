@@ -26,7 +26,22 @@ enum PencilDoubleTapAction: String, CaseIterable, Identifiable {
     case toggleEraser = "Radír váltás"
     case undo = "Visszavonás (Ctrl+Z)"
     case brushSize = "Ecsetméret (F)"
+    case brushStrength = "Ecseterő (Shift+F)"
     case toggleOrbit = "Orbit (MMB) váltás"
+    case rightClick = "Jobb klikk"
+    case none = "Kikapcsolva"
+
+    var id: String { rawValue }
+}
+
+enum PencilSqueezeAction: String, CaseIterable, Identifiable {
+    case toggleOrbit = "Orbit (MMB) váltás"
+    case brushSize = "Ecsetméret (F)"
+    case brushStrength = "Ecseterő (Shift+F)"
+    case undo = "Visszavonás (Ctrl+Z)"
+    case toggleEraser = "Radír váltás"
+    case toggleQuickKeys = "ExpressKeys elrejtése/mutatása"
+    case none = "Kikapcsolva"
 
     var id: String { rawValue }
 }
@@ -41,6 +56,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     var onMonitorsReceived: (([String]) -> Void)?
     var onTransformChange: ((CGFloat, CGSize) -> Void)?
     var onDoubleTapAction: ((PencilDoubleTapAction) -> Void)?
+    var onSqueezeAction: ((PencilSqueezeAction) -> Void)?
 
     var monitorIndex: Int = 0
     var videoAspectRatio: CGFloat = 16.0 / 9.0
@@ -51,6 +67,7 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     var pressureGamma: Double = 1.0
     var fingerGestureMode: FingerGestureMode = .blenderViewport
     var doubleTapAction: PencilDoubleTapAction = .toggleEraser
+    var squeezeAction: PencilSqueezeAction = .toggleOrbit
     private(set) var hardwarePressureSupported: Bool = true
 
     private(set) var zoomScale: CGFloat = 1.0
@@ -237,6 +254,14 @@ final class PencilOverlayView: UIView, URLSessionWebSocketDelegate, UIPencilInte
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
         DispatchQueue.main.async {
             self.onDoubleTapAction?(self.doubleTapAction)
+        }
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended else { return }
+        DispatchQueue.main.async {
+            self.onSqueezeAction?(self.squeezeAction)
         }
     }
 
