@@ -22,11 +22,23 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
     private var ppsData: Data?
     private var formatDescription: CMVideoFormatDescription?
 
+    private let jpegImageView: UIImageView = {
+        let iv = UIImageView()
+        iv.contentMode = .scaleAspectFit
+        iv.backgroundColor = .clear
+        iv.isUserInteractionEnabled = false
+        iv.isHidden = true
+        return iv
+    }()
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
         isUserInteractionEnabled = false
+        jpegImageView.frame = bounds
+        jpegImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(jpegImageView)
     }
 
     required init?(coder: NSCoder) {
@@ -34,6 +46,9 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
         isUserInteractionEnabled = false
+        jpegImageView.frame = bounds
+        jpegImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(jpegImageView)
     }
 
     func connect(host: String, port: Int, monitor: Int, fps: Int = 60, mbps: Int = 30) {
@@ -81,7 +96,29 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
         }
     }
 
-    private func handleNalUnit(_ nal: Data) {
+    private func handleNalUnit(_ packet: Data) {
+        guard packet.count > 1 else { return }
+        let kind = packet[0]
+        let payload = packet.subdata(in: 1..<packet.count)
+
+        if kind == 0x02 {
+            // Built-in zero-download BitBlt+JPEG frame
+            if let img = UIImage(data: payload) {
+                let aspect = img.size.width / max(1, img.size.height)
+                DispatchQueue.main.async {
+                    if self.jpegImageView.isHidden {
+                        self.jpegImageView.isHidden = false
+                        self.displayLayer.flushAndRemoveImage()
+                    }
+                    self.jpegImageView.image = img
+                    self.onVideoAspect?(aspect)
+                }
+            }
+            return
+        }
+
+        // kind == 0x01: H.264 Annex-B NAL
+        let nal = payload
         guard !nal.isEmpty else { return }
         let nalType = nal[0] & 0x1F
 

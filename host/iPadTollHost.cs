@@ -2,6 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -218,6 +221,16 @@ namespace iPadTollHost
                     res[i] = i + ":" + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + "@" + r.Left + "," + r.Top;
                 }
                 return res;
+            }
+        }
+
+        public static RECT GetMonitorRect(int monitorIndex)
+        {
+            lock (_lock)
+            {
+                if (_monitors.Count == 0) return new RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 };
+                int idx = Math.Max(0, Math.Min(monitorIndex, _monitors.Count - 1));
+                return _monitors[idx];
             }
         }
 
@@ -476,11 +489,102 @@ namespace iPadTollHost
         private static string[] _monitors = new string[0];
         private static readonly CultureInfo _inv = CultureInfo.InvariantCulture;
 
-        // Native DXGI (ddagrab) + NVENC H.264 Streamer
+        // Native DXGI (ddagrab) + NVENC H.264 Streamer OR Built-in Zero-Download BitBlt+JPEG Streamer
         private static readonly object _ffmpegLock = new object();
         private static Process _ffmpegProc;
+        private static volatile bool _jpegRunning = false;
         private static byte[] _lastSps;
         private static byte[] _lastPps;
+
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.FormatID == ImageFormat.Jpeg.Guid) return c;
+            }
+            return null;
+        }
+
+        private static void StartJpegStream(int monitorIndex, int fps, int quality)
+        {
+            _jpegRunning = true;
+            Task.Run(() =>
+            {
+                ImageCodecInfo jpegCodec = GetJpegCodec();
+                var encParams = new EncoderParameters(1);
+                encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Max(30, Math.Min(95, quality)));
+                int frameDelayMs = Math.Max(8, 1000 / Math.Max(10, Math.Min(60, fps)));
+
+                Console.WriteLine("[PortableVideo] Built-in BitBlt+JPEG stream started (monitor=" + monitorIndex + ", fps=" + fps + ", q=" + quality + ")");
+
+                while (_jpegRunning)
+                {
+                    var sw = Stopwatch.StartNew();
+                    bool hasViewer = false;
+                    foreach (var c in _clients.Keys) { if (c.Role == "ipad-video") { hasViewer = true; break; } }
+                    if (!hasViewer) { Thread.Sleep(100); continue; }
+
+                    try
+                    {
+                        NativeWin32.RECT mon = NativeWin32.GetMonitorRect(monitorIndex);
+                        int srcW = Math.Max(1, mon.Right - mon.Left);
+                        int srcH = Math.Max(1, mon.Bottom - mon.Top);
+
+                        using (var srcBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb))
+                        using (var gSrc = Graphics.FromImage(srcBmp))
+                        {
+                            IntPtr hdcDest = gSrc.GetHdc();
+                            IntPtr hdcSrc = GetDC(IntPtr.Zero);
+                            BitBlt(hdcDest, 0, 0, srcW, srcH, hdcSrc, mon.Left, mon.Top, 0x00CC0020); // SRCCOPY
+                            ReleaseDC(IntPtr.Zero, hdcSrc);
+                            gSrc.ReleaseHdc(hdcDest);
+
+                            // Downscale slightly if >1600px wide for ultra-low-latency Wi-Fi
+                            int dstW = srcW > 1600 ? 1600 : srcW;
+                            int dstH = srcW > 1600 ? (int)Math.Round(srcH * (1600.0 / srcW)) : srcH;
+
+                            using (var ms = new MemoryStream(131072))
+                            {
+                                ms.WriteByte(0x02); // 0x02 = JPEG frame
+                                if (dstW != srcW)
+                                {
+                                    using (var dstBmp = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                                    using (var gDst = Graphics.FromImage(dstBmp))
+                                    {
+                                        gDst.InterpolationMode = InterpolationMode.Bilinear;
+                                        gDst.DrawImage(srcBmp, 0, 0, dstW, dstH);
+                                        dstBmp.Save(ms, jpegCodec, encParams);
+                                    }
+                                }
+                                else
+                                {
+                                    srcBmp.Save(ms, jpegCodec, encParams);
+                                }
+
+                                byte[] packet = ms.ToArray();
+                                foreach (var c in _clients.Keys)
+                                {
+                                    if (c.Role == "ipad-video") c.SendBinary(packet);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    int wait = frameDelayMs - (int)sw.ElapsedMilliseconds;
+                    if (wait > 0) Thread.Sleep(wait);
+                }
+            });
+        }
 
         private static string FindFfmpeg()
         {
@@ -508,11 +612,8 @@ namespace iPadTollHost
                 string ffmpeg = FindFfmpeg();
                 if (ffmpeg == null)
                 {
-                    Console.Error.WriteLine("[NVENC] ffmpeg.exe nem talalhato (telepitsd: winget install Gyan.FFmpeg).");
-                    foreach (var c in _clients.Keys)
-                    {
-                        if (c.Role == "ipad-video") c.SendText("{\"type\":\"nvenc-error\",\"msg\":\"ffmpeg.exe not found on PC\"}");
-                    }
+                    Console.WriteLine("[PortableVideo] ffmpeg.exe nincs jelen -> beepitett BitBlt+JPEG stream indul (0 letoltes).");
+                    StartJpegStream(monitorIndex, Math.Min(fps, 45), 72);
                     return;
                 }
 
@@ -540,6 +641,7 @@ namespace iPadTollHost
 
         private static void StopNvencStream()
         {
+            _jpegRunning = false;
             lock (_ffmpegLock)
             {
                 if (_ffmpegProc != null)
@@ -603,7 +705,13 @@ namespace iPadTollHost
 
                     foreach (var c in _clients.Keys)
                     {
-                        if (c.Role == "ipad-video") c.SendBinary(nal);
+                        if (c.Role == "ipad-video")
+                        {
+                            byte[] pkt = new byte[1 + nal.Length];
+                            pkt[0] = 0x01; // 0x01 = H.264 NAL
+                            Buffer.BlockCopy(nal, 0, pkt, 1, nal.Length);
+                            c.SendBinary(pkt);
+                        }
                     }
                 }
                 acc.RemoveRange(0, next);
@@ -640,7 +748,17 @@ namespace iPadTollHost
             _monitors = NativeWin32.RefreshMonitors();
 
             var listener = new TcpListener(IPAddress.Any, port);
-            listener.Start();
+            try
+            {
+                listener.Start();
+            }
+            catch (SocketException)
+            {
+                Console.Error.WriteLine("[HIBA] A(z) " + port + " port mar foglalt (valoszinuleg fut egy korabbi iPadTollHost.exe).");
+                Console.Error.WriteLine("Zard be a korabbi ablakot, vagy inditsd masik porton: iPadTollPortable.exe 8081");
+                Console.ReadLine();
+                return;
+            }
 
             Console.WriteLine("==================================================");
             Console.WriteLine(" iPad Toll Native Host (C# x64 Zero-Overhead)");
@@ -944,8 +1062,8 @@ namespace iPadTollHost
                 Console.WriteLine("[WS] Registered: " + client.Role);
                 if (client.Role == "ipad-video")
                 {
-                    if (_lastSps != null) client.SendBinary(_lastSps);
-                    if (_lastPps != null) client.SendBinary(_lastPps);
+                    if (_lastSps != null) { var p = new byte[1 + _lastSps.Length]; p[0] = 0x01; Buffer.BlockCopy(_lastSps, 0, p, 1, _lastSps.Length); client.SendBinary(p); }
+                    if (_lastPps != null) { var p = new byte[1 + _lastPps.Length]; p[0] = 0x01; Buffer.BlockCopy(_lastPps, 0, p, 1, _lastPps.Length); client.SendBinary(p); }
                 }
                 foreach (var c in _clients.Keys)
                 {
