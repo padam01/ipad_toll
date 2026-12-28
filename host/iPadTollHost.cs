@@ -502,9 +502,10 @@ namespace iPadTollHost
         private static string[] _monitors = new string[0];
         private static readonly CultureInfo _inv = CultureInfo.InvariantCulture;
 
-        // Native DXGI (ddagrab) + NVENC H.264 Streamer OR Built-in Zero-Download BitBlt+JPEG Streamer
+        // Native DXGI (ddagrab) + H.264 Cascade (NVENC -> MediaFoundation -> libx264) OR BitBlt+JPEG
         private static readonly object _ffmpegLock = new object();
         private static Process _ffmpegProc;
+        private static volatile bool _ffmpegWanted = false;
         private static volatile bool _jpegRunning = false;
         private static int _lastEncodeMs = 0;
         private static int _currentFps = 0;
@@ -655,25 +656,48 @@ namespace iPadTollHost
             return null;
         }
 
-        private static void StartNvencStream(int monitorIndex, int fps, int bitrateMbps)
+        private static void StartNvencStream(int monitorIndex, int fps, int bitrateMbps, int tier = 0)
         {
             lock (_ffmpegLock)
             {
                 StopNvencStream();
+                _ffmpegWanted = true;
                 string ffmpeg = FindFfmpeg();
-                if (ffmpeg == null)
+                if (ffmpeg == null || tier > 2)
                 {
-                    Console.WriteLine("[PortableVideo] ffmpeg.exe nincs jelen -> optimalizalt BitBlt+JPEG stream indul (0 letoltes).");
+                    Console.WriteLine("[PortableVideo] Optimalizalt BitBlt+JPEG stream indul (fallback).");
                     StartJpegStream(monitorIndex, Math.Min(fps, 60), 60);
                     return;
                 }
 
                 _lastSps = null;
                 _lastPps = null;
-                string args = string.Format(
-                    "-hide_banner -loglevel error -f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse=0 " +
-                    "-c:v h264_nvenc -preset p1 -tune ull -zerolatency 1 -profile:v high -b:v {2}M -maxrate {3}M -bufsize 10M -g {1} -bf 0 -f h264 -",
-                    monitorIndex, fps, bitrateMbps, bitrateMbps + 5);
+                string tierName;
+                string args;
+                if (tier == 0)
+                {
+                    tierName = "h264_nvenc";
+                    args = string.Format(
+                        "-hide_banner -loglevel error -f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse=0 " +
+                        "-c:v h264_nvenc -preset p1 -tune ull -zerolatency 1 -profile:v high -b:v {2}M -maxrate {3}M -bufsize 10M -g {1} -bf 0 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, bitrateMbps + 5);
+                }
+                else if (tier == 1)
+                {
+                    tierName = "h264_mf";
+                    args = string.Format(
+                        "-hide_banner -loglevel error -f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse=0,hwdownload,format=bgra,format=nv12 " +
+                        "-c:v h264_mf -rate_control cbr -b:v {2}M -g {1} -f h264 -",
+                        monitorIndex, fps, bitrateMbps);
+                }
+                else
+                {
+                    tierName = "libx264";
+                    args = string.Format(
+                        "-hide_banner -loglevel error -f lavfi -i ddagrab=output_idx={0}:framerate={1}:draw_mouse=0,hwdownload,format=bgra,format=yuv420p " +
+                        "-c:v libx264 -preset ultrafast -tune zerolatency -profile:v high -b:v {2}M -maxrate {3}M -bufsize 8M -g {1} -bf 0 -f h264 -",
+                        monitorIndex, fps, bitrateMbps, bitrateMbps + 5);
+                }
 
                 var psi = new ProcessStartInfo(ffmpeg, args)
                 {
@@ -683,15 +707,16 @@ namespace iPadTollHost
                     CreateNoWindow = true
                 };
                 _ffmpegProc = Process.Start(psi);
-                Console.WriteLine("[NVENC] Started: monitor=" + monitorIndex + " fps=" + fps + " bitrate=" + bitrateMbps + "M");
+                Console.WriteLine("[Video] Started " + tierName + ": monitor=" + monitorIndex + " fps=" + fps + " bitrate=" + bitrateMbps + "M");
 
                 Task.Run(() => ReadFfmpegStderr(_ffmpegProc));
-                Task.Run(() => StreamAnnexBNals(_ffmpegProc));
+                Task.Run(() => StreamAnnexBNals(_ffmpegProc, monitorIndex, fps, bitrateMbps, tier));
             }
         }
 
         private static void StopNvencStream()
         {
+            _ffmpegWanted = false;
             _jpegRunning = false;
             lock (_ffmpegLock)
             {
@@ -716,8 +741,9 @@ namespace iPadTollHost
             catch { }
         }
 
-        private static void StreamAnnexBNals(Process proc)
+        private static void StreamAnnexBNals(Process proc, int monitorIndex, int fps, int bitrateMbps, int tier)
         {
+            bool gotAnyBytes = false;
             try
             {
                 Stream stdout = proc.StandardOutput.BaseStream;
@@ -726,11 +752,18 @@ namespace iPadTollHost
                 int read;
                 while ((read = stdout.Read(buf, 0, buf.Length)) > 0)
                 {
+                    gotAnyBytes = true;
                     for (int i = 0; i < read; i++) acc.Add(buf[i]);
                     EmitCompleteNals(acc);
                 }
             }
             catch { }
+
+            if (!gotAnyBytes && _ffmpegWanted)
+            {
+                Console.WriteLine("[Video] Encoder tier " + tier + " sikertelen -> valtas kovetkezo enkoderrre...");
+                StartNvencStream(monitorIndex, fps, bitrateMbps, tier + 1);
+            }
         }
 
         private static int _nvencFrameCount = 0;
