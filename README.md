@@ -1,8 +1,8 @@
-# iPad Toll v2.1.3 — Natív Wacom / Astropad Studio Mód (Windows + iPadOS)
+# iPad Toll v2.1.4 — Natív Wacom / Astropad Studio Mód (Windows + iPadOS)
 
 Vezeték nélküli (**TLS 1.3 Wi-Fi**) és vezetékes (**USB-C `<1 ms`**) képernyőtükrözés, valamint **240 Hz-es natív Apple Pencil (Hover + Nyomás + Dőlés + Barrel Roll + Szerkeszthető Pie Menü + ExpressKeys + Numpad)** vezérlés Windows PC-hez (Blender, Krita, Photoshop, ZBrush, CAD), **böngésző és külső FFmpeg nélkül**.
 
-## Főbb funkciók (v2.1.3)
+## Főbb funkciók (v2.1.4)
 - **Nulla-FFmpeg .NET 8 Single-File Windows Host:** Egyetlen önálló `iPadTollPortable.exe` — beépített **DXGI Desktop Duplication** képernyőrögzítéssel és többszintű videó enkóder-kaszkáddal: **direkt CUDA/NVENC H.264** (`auto`/`h264` módban elsőbbséggel) → **Windows MediaFoundation hardveres MFT** (`H.264` / `HEVC`) → **MediaFoundation szoftveres MFT** → **beépített GDI BitBlt + JPEG (`0x02`)** végső fallback. Nincs külső `ffmpeg.exe` telepítés!
 - **Windows Rendszertálca (System Tray) + QR-kód ablak:** Csendben fut a tálcán (nincs fekete konzolablak; `--console` kapcsolóval opcionális konzol log + ASCII QR). Jobb klikk menü:
   - **QR-kód és PIN megjelenítése** (élő IP/port/PIN másolás, USB-C státusz)

@@ -79,7 +79,7 @@ public sealed class UsbmuxdBridge : IDisposable
                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">" +
                     "<plist version=\"1.0\"><dict>" +
                     "<key>MessageType</key><string>Listen</string>" +
-                    "<key>ClientVersionString</key><string>iPadTollHost-2.1.3</string>" +
+                    "<key>ClientVersionString</key><string>iPadTollHost-2.1.4</string>" +
                     "<key>ProgName</key><string>iPadTollHost</string>" +
                     "</dict></plist>";
 
@@ -179,7 +179,7 @@ public sealed class UsbmuxdBridge : IDisposable
                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">" +
                 "<plist version=\"1.0\"><dict>" +
                 "<key>MessageType</key><string>Connect</string>" +
-                "<key>ClientVersionString</key><string>iPadTollHost-2.1.3</string>" +
+                "<key>ClientVersionString</key><string>iPadTollHost-2.1.4</string>" +
                 "<key>ProgName</key><string>iPadTollHost</string>" +
                 $"<key>DeviceID</key><integer>{deviceId}</integer>" +
                 $"<key>PortNumber</key><integer>{portNetOrder}</integer>" +

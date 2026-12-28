@@ -90,7 +90,7 @@ public static class FirewallDiagnostics
             string? ourExe = GetOurExePath();
             dynamic rule = Activator.CreateInstance(ruleType)!;
             rule.Name = ruleName;
-            rule.Description = "iPad Toll v2.1.3 bejövő TCP engedélyezése";
+            rule.Description = "iPad Toll v2.1.4 bejövő TCP engedélyezése";
             rule.Protocol = NET_FW_IP_PROTOCOL_TCP;
             rule.LocalPorts = port.ToString();
             rule.Direction = NET_FW_RULE_DIR_IN;

@@ -1066,7 +1066,7 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 )
             }
         }
-        applyNewFormatDescription(status: status, desc: desc)
+        applyNewFormatDescription(status: status, desc: desc, codecType: kCMVideoCodecType_H264)
     }
 
     private func rebuildHevcFormatDescriptionOnQueue() {
@@ -1094,20 +1094,46 @@ final class NativeH264View: UIView, URLSessionWebSocketDelegate {
                 }
             }
         }
-        applyNewFormatDescription(status: status, desc: desc)
+        applyNewFormatDescription(status: status, desc: desc, codecType: kCMVideoCodecType_HEVC)
     }
 
-    private func applyNewFormatDescription(status: OSStatus, desc: CMVideoFormatDescription?) {
-        guard status == noErr, let desc else { return }
-        formatDescription = desc
+    private func applyNewFormatDescription(status: OSStatus, desc: CMVideoFormatDescription?, codecType: CMVideoCodecType) {
+        guard status == noErr, let baseDesc = desc else { return }
+        let finalDesc = attachSrgbBt709Extensions(to: baseDesc, codecType: codecType)
+        formatDescription = finalDesc
         let dims = CMVideoFormatDescriptionGetPresentationDimensions(
-            desc,
+            finalDesc,
             usePixelAspectRatio: true,
             useCleanAperture: true
         )
         if dims.width > 0 && dims.height > 0 {
             reportAspectIfNeededOnQueue(CGFloat(dims.width / dims.height))
         }
+    }
+
+    /// Tags untagged Windows desktop H.264/HEVC streams as BT.709 Limited Range with sRGB transfer
+    /// so AVSampleBufferDisplayLayer avoids Apple's 1.96 Rec.709 gamma lift ("grey veil" on dark UI).
+    private func attachSrgbBt709Extensions(
+        to baseDesc: CMVideoFormatDescription,
+        codecType: CMVideoCodecType
+    ) -> CMVideoFormatDescription {
+        var merged = (CMFormatDescriptionGetExtensions(baseDesc) as? [CFString: Any]) ?? [:]
+        merged[kCMFormatDescriptionExtension_ColorPrimaries] = kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+        merged[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+        merged[kCMFormatDescriptionExtension_TransferFunction] = kCMFormatDescriptionTransferFunction_sRGB
+        merged[kCMFormatDescriptionExtension_FullRangeVideo] = kCFBooleanFalse
+
+        let dims = CMVideoFormatDescriptionGetDimensions(baseDesc)
+        var tagged: CMVideoFormatDescription?
+        let createStatus = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: codecType,
+            width: dims.width,
+            height: dims.height,
+            extensions: merged as CFDictionary,
+            formatDescriptionOut: &tagged
+        )
+        return (createStatus == noErr && tagged != nil) ? tagged! : baseDesc
     }
 
     private func enqueueLengthPrefixedBufferOnQueue(

@@ -1,4 +1,4 @@
-# iPadTollNative v2.1.3 (Natív iPadOS alkalmazás)
+# iPadTollNative v2.1.4 (Natív iPadOS alkalmazás)
 
 Natív SwiftUI + UIKit iPadOS kliens közvetlen **`UIHoverGestureRecognizer`**, **`UITouch` (240 Hz)**, **`NWBrowser` (Bonjour)**, **`NWListener` (USB-C)**, **`AVCaptureSession` (QR-kód)** és **`AVSampleBufferDisplayLayer` (VideoToolbox H.264 / HEVC)** dekóderrel.
 
@@ -18,7 +18,7 @@ Natív SwiftUI + UIKit iPadOS kliens közvetlen **`UIHoverGestureRecognizer`**, 
    - **Bonjour / Kézi IP:** Válaszd ki a helyi hálózaton automatikusan megjelenő PC-t, és add meg a 6 számjegyű PIN-t (ha már mentve van a gép, 1 érintéssel csatlakozik).
    - **USB-C (`<1 ms`):** Kábellel csatlakoztatva (ha a PC-n fut az Apple Mobile Device Service) az iPad `8081`-es portján keresztül a kezdőképernyő **USB-C** kártyájáról közvetlenül beléphetsz, Wi-Fi és PIN nélkül (`USB-C` jelvény a HUD-on).
 
-## Főbb alkalmazáson belüli funkciók (v2.1.3)
+## Főbb alkalmazáson belüli funkciók (v2.1.4)
 - **Alacsony késleltetésű videódekóder (`0x03` H.264 / `0x04` HEVC / `0x02` JPEG):** Hossz-prefixelt AVCC/HVCC csomagolás (host oldalon NVENC H.264 → MediaFoundation HEVC/H.264 MFT → SW MFT → GDI/JPEG kaszkád), **Ultra gyors / Kiegyensúlyozott / Éles szöveg** presetek, `Auto / HEVC / H.264` kodek választó, **30 / 60 / 120 FPS**, **10–50 Mbps**, **PC kurzor mutatása** és letisztított HUD telemetria (egyesített késleltetés `ms` + `FPS` + aktív kódoló + bitráta).
 - **240 Hz bináris toll (`0x10`) & Wacom ergonómia:** Kötegelt 240 Hz mintavétel, **interaktív 3 pontos nyomásgörbe-szerkesztő + élő tesztpad** (`Auto` / `Kikapcsolva`), dőlés- és forgatás-érzékeny hover gyűrű, **300 ms tenyérvédelem**, **Zen mód** és **Ujj-zár** (Csak Pencil).
 - **Kreatív eszközök & egységesített Beállítások:**

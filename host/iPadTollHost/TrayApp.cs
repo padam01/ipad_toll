@@ -57,7 +57,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _ownedTrayIcon,
-            Text = $"iPad Toll v2.1.3 (Port {_server.Port})",
+            Text = $"iPad Toll v2.1.4 (Port {_server.Port})",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -83,7 +83,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         string pinInfo = _server.NoPin ? "PIN kikapcsolva" : $"PIN: {_server.SessionPin}";
         _trayIcon.ShowBalloonTip(
             4000,
-            "iPad Toll v2.1.3 elindult",
+            "iPad Toll v2.1.4 elindult",
             $"IP: {primaryIp}:{_server.Port}  |  {pinInfo}\nKattints az ikonra a QR-kódhoz!",
             ToolTipIcon.Info);
     }
@@ -242,7 +242,7 @@ public sealed class QrPairingForm : Form
         _server = server;
         _usbBridge = usbBridge;
 
-        Text = "iPad Toll v2.1.3 — Párosítás (QR & PIN)";
+        Text = "iPad Toll v2.1.4 — Párosítás (QR & PIN)";
         ClientSize = new Size(420, 560);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;

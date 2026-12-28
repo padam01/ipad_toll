@@ -1169,17 +1169,18 @@ internal sealed unsafe class DxgiDuplicator : IDisposable
         int r10, int g10, int b10,
         int r11, int g11, int b11)
     {
-        yRow0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-        yRow0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-        yRow1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-        yRow1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+        // ITU-R BT.709 Limited Range (Y: 16..235, UV: 16..240) to match HD H.264/HEVC decoders.
+        yRow0[x] = (byte)(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
+        yRow0[x + 1] = (byte)(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
+        yRow1[x] = (byte)(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
+        yRow1[x + 1] = (byte)(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
 
         int rAvg = (r00 + r01 + r10 + r11) >> 2;
         int gAvg = (g00 + g01 + g10 + g11) >> 2;
         int bAvg = (b00 + b01 + b10 + b11) >> 2;
 
-        uvRow[x] = (byte)Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
-        uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
+        uvRow[x] = (byte)Math.Clamp(((-26 * rAvg - 86 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
+        uvRow[x + 1] = (byte)Math.Clamp(((112 * rAvg - 102 * gAvg - 10 * bAvg + 128) >> 8) + 128, 16, 240);
     }
 
     private static byte[] BuildHalfToSrgbLut()
@@ -1377,27 +1378,27 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
         IntPtr inType = IntPtr.Zero;
         try
         {
-            if (DxgiCom.MFCreateMediaType(&outType) != DxgiCom.S_OK) return false;
-            DxgiCom.Attributes_SetGUID(outType, DxgiCom.MF_MT_MAJOR_TYPE, DxgiCom.MFMediaType_Video);
-            DxgiCom.Attributes_SetGUID(outType, DxgiCom.MF_MT_SUBTYPE, outSubtype);
-            DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_AVG_BITRATE, (uint)(mbps * 1_000_000));
-            DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_INTERLACE_MODE, 2);
-            DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_FRAME_SIZE, DxgiCom.Pack2UInt32((uint)width, (uint)height));
-            DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_FRAME_RATE, DxgiCom.Pack2UInt32((uint)fps, 1));
-            DxgiCom.Attributes_SetUINT64(outType, DxgiCom.MF_MT_PIXEL_ASPECT_RATIO, DxgiCom.Pack2UInt32(1, 1));
-            if (!IsHevc) DxgiCom.Attributes_SetUINT32(outType, DxgiCom.MF_MT_MPEG2_PROFILE, 77);
+            if (!TryCreateMediaType(out outType, outSubtype, width, height, fps, (uint)(mbps * 1_000_000), includeColorimetry: true))
+                return false;
 
-            if (DxgiCom.MFT_SetOutputType(mft, 0, outType, 0) != DxgiCom.S_OK) return false;
+            if (DxgiCom.MFT_SetOutputType(mft, 0, outType, 0) != DxgiCom.S_OK)
+            {
+                DxgiCom.SafeRelease(ref outType);
+                if (!TryCreateMediaType(out outType, outSubtype, width, height, fps, (uint)(mbps * 1_000_000), includeColorimetry: false))
+                    return false;
+                if (DxgiCom.MFT_SetOutputType(mft, 0, outType, 0) != DxgiCom.S_OK) return false;
+            }
 
-            if (DxgiCom.MFCreateMediaType(&inType) != DxgiCom.S_OK) return false;
-            DxgiCom.Attributes_SetGUID(inType, DxgiCom.MF_MT_MAJOR_TYPE, DxgiCom.MFMediaType_Video);
-            DxgiCom.Attributes_SetGUID(inType, DxgiCom.MF_MT_SUBTYPE, DxgiCom.MFVideoFormat_NV12);
-            DxgiCom.Attributes_SetUINT32(inType, DxgiCom.MF_MT_INTERLACE_MODE, 2);
-            DxgiCom.Attributes_SetUINT64(inType, DxgiCom.MF_MT_FRAME_SIZE, DxgiCom.Pack2UInt32((uint)width, (uint)height));
-            DxgiCom.Attributes_SetUINT64(inType, DxgiCom.MF_MT_FRAME_RATE, DxgiCom.Pack2UInt32((uint)fps, 1));
-            DxgiCom.Attributes_SetUINT64(inType, DxgiCom.MF_MT_PIXEL_ASPECT_RATIO, DxgiCom.Pack2UInt32(1, 1));
+            if (!TryCreateMediaType(out inType, DxgiCom.MFVideoFormat_NV12, width, height, fps, avgBitrate: 0, includeColorimetry: true))
+                return false;
 
-            if (DxgiCom.MFT_SetInputType(mft, 0, inType, 0) != DxgiCom.S_OK) return false;
+            if (DxgiCom.MFT_SetInputType(mft, 0, inType, 0) != DxgiCom.S_OK)
+            {
+                DxgiCom.SafeRelease(ref inType);
+                if (!TryCreateMediaType(out inType, DxgiCom.MFVideoFormat_NV12, width, height, fps, avgBitrate: 0, includeColorimetry: false))
+                    return false;
+                if (DxgiCom.MFT_SetInputType(mft, 0, inType, 0) != DxgiCom.S_OK) return false;
+            }
 
             UpdateOutputStreamInfo(mft, width, height);
 
@@ -1423,6 +1424,40 @@ internal sealed unsafe class MfVideoEncoder : IFrameEncoder
             DxgiCom.SafeRelease(ref outType);
             DxgiCom.SafeRelease(ref inType);
         }
+    }
+
+    private bool TryCreateMediaType(
+        out IntPtr mediaType,
+        Guid subtype,
+        int width,
+        int height,
+        int fps,
+        uint avgBitrate,
+        bool includeColorimetry)
+    {
+        mediaType = IntPtr.Zero;
+        IntPtr mt = IntPtr.Zero;
+        if (DxgiCom.MFCreateMediaType(&mt) != DxgiCom.S_OK || mt == IntPtr.Zero) return false;
+        mediaType = mt;
+        DxgiCom.Attributes_SetGUID(mediaType, DxgiCom.MF_MT_MAJOR_TYPE, DxgiCom.MFMediaType_Video);
+        DxgiCom.Attributes_SetGUID(mediaType, DxgiCom.MF_MT_SUBTYPE, subtype);
+        if (avgBitrate > 0)
+        {
+            DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_AVG_BITRATE, avgBitrate);
+            if (!IsHevc) DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_MPEG2_PROFILE, 77);
+        }
+        DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_INTERLACE_MODE, 2);
+        DxgiCom.Attributes_SetUINT64(mediaType, DxgiCom.MF_MT_FRAME_SIZE, DxgiCom.Pack2UInt32((uint)width, (uint)height));
+        DxgiCom.Attributes_SetUINT64(mediaType, DxgiCom.MF_MT_FRAME_RATE, DxgiCom.Pack2UInt32((uint)fps, 1));
+        DxgiCom.Attributes_SetUINT64(mediaType, DxgiCom.MF_MT_PIXEL_ASPECT_RATIO, DxgiCom.Pack2UInt32(1, 1));
+        if (includeColorimetry)
+        {
+            DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_YUV_MATRIX, DxgiCom.MFVideoTransferMatrix_BT709);
+            DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_VIDEO_PRIMARIES, DxgiCom.MFVideoPrimaries_BT709);
+            DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_TRANSFER_FUNCTION, DxgiCom.MFVideoTransFunc_709);
+            DxgiCom.Attributes_SetUINT32(mediaType, DxgiCom.MF_MT_VIDEO_NOMINAL_RANGE, DxgiCom.MFNominalRange_16_235);
+        }
+        return true;
     }
 
     private void UpdateOutputStreamInfo(IntPtr mft, int fallbackW, int fallbackH)

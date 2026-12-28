@@ -1,6 +1,6 @@
 import UIKit
 
-/// Native UIKit overlay implementing Wacom + Astropad Studio v2.1.3 input:
+/// Native UIKit overlay implementing Wacom + Astropad Studio v2.1.4 input:
 /// - True Apple Pencil Hover with tilt & barrel-roll reactive nib indicator
 /// - 240Hz batched 24-byte binary pen frames (`0x10`) with 3-point pressure curve
 /// - 300ms palm rejection after lifting Apple Pencil + 1-tap Finger Lock

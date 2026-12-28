@@ -222,7 +222,7 @@ struct ContentView: View {
                     .font(.system(size: 44))
                     .foregroundColor(.cyan)
 
-                Text("iPad Toll v2.1.3 — Wacom / Astropad Mód")
+                Text("iPad Toll v2.1.4 — Wacom / Astropad Mód")
                     .font(.title.bold())
 
                 Text("Alacsony késleltetésű kijelző és 240Hz Apple Pencil rajztábla")

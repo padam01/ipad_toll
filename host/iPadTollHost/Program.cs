@@ -101,7 +101,7 @@ internal static class Program
             {
                 MessageBox.Show(
                     failText,
-                    "iPad Toll v2.1.3 — Indítási hiba",
+                    "iPad Toll v2.1.4 — Indítási hiba",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
@@ -220,7 +220,7 @@ internal static class Program
     {
         string primaryIp = HostConfig.GetLanIps().FirstOrDefault() ?? "127.0.0.1";
         Console.WriteLine("==================================================");
-        Console.WriteLine(" iPad Toll v2.1.3 Portable Host (.NET 8 DXGI + MF)");
+        Console.WriteLine(" iPad Toll v2.1.4 Portable Host (.NET 8 DXGI + MF)");
         Console.WriteLine("==================================================");
         Console.WriteLine($" Port: {server.Port} ({(server.UseTls ? "TLS 1.3 wss://" : "plain ws://")})");
         Console.WriteLine(server.NoPin ? " PIN: KIKAPCSOLVA (--no-pin)" : $" Parositasi PIN: {server.SessionPin}");

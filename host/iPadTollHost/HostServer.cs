@@ -232,7 +232,7 @@ public sealed class HostServer : IDisposable
 
             if (!wantsUpgrade)
             {
-                await WriteHttpResponseAsync(transportStream, "200 OK", "iPad Toll v2.1.3 Portable Host fut. Csatlakozz a natív iPad appból!", hsCts.Token);
+                await WriteHttpResponseAsync(transportStream, "200 OK", "iPad Toll v2.1.4 Portable Host fut. Csatlakozz a natív iPad appból!", hsCts.Token);
                 return;
             }
 
